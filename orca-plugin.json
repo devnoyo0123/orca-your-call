@@ -1,0 +1,45 @@
+{
+  "manifestVersion": 2,
+  "id": "my-board",
+  "name": "내 결정 보드",
+  "version": "0.1.0",
+  "description": "나를 기다리는 에이전트 세션만 모아 보여주는 보기 전용 보드.",
+  "engines": {
+    "orca": ">=1.4.259"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "내 결정 보드",
+        "icon": "bell",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "waiting",
+        "text": "내 결정 0",
+        "icon": "bell",
+        "tooltip": "나를 기다리는 에이전트 세션 수"
+      }
+    ],
+    "events": [
+      { "on": "agent.status.changed" },
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "workspace:read" },
+    { "kind": "workspace:write" },
+    { "kind": "agent:read" },
+    { "kind": "terminal:read" }
+  ]
+}
