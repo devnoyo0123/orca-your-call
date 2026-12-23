@@ -26,9 +26,9 @@ test('uses explicit model as one argument and disables shell and persistent sess
 
 test('bounds AI options and keeps Git and model details authoritative', async () => {
   const input = { kind: 'needs', text: 'example', model: { provider: 'claude', name: '' } } as const
-  const raw = JSON.stringify({ summary: '질문', options: ['A', {}, 'B', 'C', 'D'], git: 'fake', model: 'fake' })
+  const raw = JSON.stringify({ summary: '질문', options: ['A', {}, 'B', 'C', 'D', 'E', 'F', 'G'], git: 'fake', model: 'fake' })
   const report = parseReport(raw, input, 'shared')
-  assert.deepEqual(report.options, ['A', 'B', 'C'])
+  assert.deepEqual(report.options, ['A', 'B', 'C', 'D', 'E', 'F'])
   assert.equal(report.git, 'shared')
   assert.equal(report.model, 'claude · 기본 모델')
   assert.equal(report.verification, '')

@@ -210,7 +210,7 @@ const settings = { auto: true, needs: { provider: 'claude', name: 'sonnet' }, do
 const fakeReport = { summary: '완료', question: '', recommendation: '', options: [], verification: '', followUp: '', git: '', model: 'codex' }
 const tick = () => new Promise(resolve => setTimeout(resolve, 10))
 
-test('summarizes newly finished sessions by default, but not decisions, and stops when turned off', async () => {
+test('summarizes finished sessions without decision cards when those are off, and stops when turned off', async () => {
   const saved = { auto: false, needs: settings.needs, done: settings.done }
   const host = hostWith([agent('t1', 'done', 1), agent('t2', 'working', 1)], { settings: saved })
   const calls: string[] = []
@@ -262,7 +262,7 @@ test('stores model choices, deduplicates running jobs and drops stale results', 
     analyze: async () => { calls++; await gate; return fakeReport }
   }) }, { host })
   const start = await worker.request('board.refresh')
-  assert.equal(start.settings?.auto, false)
+  assert.equal(start.settings?.auto, true)
   const config = { ...settings, auto: false, autoDone: false }
   await worker.request('board.settings', config)
   assert.deepEqual(host.data().storage.settings, config)
@@ -597,9 +597,48 @@ test('shows closing action requests without reviving dismissed or quoted questio
   for (const line of ['진행할까요?', '어떤 모델을 선택하시겠어요?', '지금 푸시해도 될까요?', '어떤 색이 좋으세요?', '어디에 저장하면 될까요?', 'Which folder should I use?', '어떤 색？', '원하는 색상을 알려주세요.']) {
     assert.equal(main.decisionQuestion(line), line)
   }
-  for (const line of ['> 진행할까요?', '“진행할까요?”', '예시: 진행할까요?', 'Example: Why?', '진행할까요?\n끝났습니다.']) {
+  for (const line of ['> 진행할까요?', '“진행할까요?”', '예시: 진행할까요?', 'Example: Why?']) {
     assert.equal(main.decisionQuestion(line), undefined)
   }
+})
+
+test('finds a question followed by options or a note, but not quoted or discussed ones', () => {
+  for (const [message, question] of [
+    ['고쳤습니다.\n\n어느 쪽으로 할까요?\n1. 최신순\n2. 이름순', '어느 쪽으로 할까요?'],
+    ['고쳤습니다.\n\n**어느 쪽으로 할까요?**\n\n- 최신순\n- 이름순', '어느 쪽으로 할까요?'],
+    ['바꿨습니다. 커밋할까요? 말씀하시기 전에는 하지 않겠습니다.', '커밋할까요?'],
+    ['#297478 결과를 알려 드릴까요? 실패하면 다시 묻겠습니다.', '#297478 결과를 알려 드릴까요?'],
+    ['Done.\n\nShould I push it? Tests pass.', 'Should I push it?']
+  ] as const) assert.equal(main.decisionQuestion(message), question)
+  for (const message of [
+    '커밋할까요?\n\n커밋까지 마쳤습니다.',
+    '초안입니다.\n\n> 반영해도 될까요?\n\n보내셔도 됩니다.',
+    '초안입니다.\n```\n반영해도 될까요?\n```\n보내셔도 됩니다.',
+    '왜 느릴까? 캐시가 없어서입니다.',
+    '"새로 만들까요?" 창이 뜹니다.'
+  ]) assert.equal(main.decisionQuestion(message), undefined)
+})
+
+test('makes decision cards for new questions by default', async () => {
+  const host = hostWith([{ ...agent('a', 'done', 50), terminalId: null, title: null }])
+  let updatedAt = 50
+  let lastAssistantMessage = '끝났습니다.'
+  const calls: string[] = []
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
+    listChats: async () => [{ ...choiceChat, state: 'done', updatedAt, lastAssistantMessage }],
+    readChat: async () => lastAssistantMessage,
+    analyze: async ({ kind }) => { calls.push(kind); return { ...fakeReport, options: ['네', '아니요'] } }
+  }) }, { host })
+  await worker.request('board.refresh')
+  await tick()
+  assert.deepEqual(calls, [])
+  updatedAt += 5000
+  lastAssistantMessage = '고쳤습니다. 커밋할까요? 말씀하시기 전에는 하지 않겠습니다.'
+  await worker.request('board.refresh')
+  await tick()
+  assert.deepEqual(calls, ['needs'])
+  assert.deepEqual((await worker.request('board.get')).items[0]?.report?.options, ['네', '아니요'])
+  await worker.deactivate()
 })
 
 test('unchanged questions preserve card identity across tool updates while since stays fresh', async () => {

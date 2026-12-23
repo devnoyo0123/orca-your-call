@@ -16,7 +16,7 @@ import { readChoices, clickChoice, matchesLabels } from './choices'
 const defaults: Settings = {
   needs: { provider: 'claude', name: '' },
   done: { provider: 'claude', name: '' },
-  auto: false
+  auto: true
 }
 
 function validSettings(value: unknown): value is Settings {
@@ -132,14 +132,42 @@ export function tail(lines: readonly string[], count = SHOWN_LINES): string {
 }
 
 // A completed chat turn can still end in a direct request for a decision.
-// Restrict this heuristic to a short, unquoted closing question.
+// Restrict this heuristic to a short, unquoted question near the end.
 export function decisionQuestion(message?: string | null): string | undefined {
   const line = message?.trimEnd().split('\n').at(-1)?.trim()
-  if (!line || line.length > 400 || /^[>|`"“‘']/.test(line)) return
+  if (!line) return
+  return closingQuestion(line) ?? askedQuestion(message!)
+}
+
+function closingQuestion(line: string): string | undefined {
+  if (line.length > 400 || /^[>|`"“‘']/.test(line)) return
   const question = line.replace(/\*\*|__/g, '').split(/(?<=[.!?])\s+/).at(-1)!.trim()
   if (/^(?:예시|예제|예를 들어|질문 예|가령|example:|e\.g\.:|[>“‘"'])/i.test(question)) return
   if (/[?？]$/.test(question) ||
       /(?:알려|말씀해|선택해|답해|답변해|입력해|정해|골라)\s*(?:주세요|주십시오|주시면 됩니다)[.!]?$/.test(question)) return question
+}
+
+/**
+ * A question the agent asked just before its closing words, such as options or
+ * a note. Only wording that asks the user to decide counts here, since a closing
+ * paragraph may also quote or discuss a question.
+ */
+function askedQuestion(message: string): string | undefined {
+  const blocks = message.replace(/^```[\s\S]*?^```/gm, '').trim().split(/\n\s*\n/)
+  const isList = (block: string) => /^\s*(?:[-*•]|\d+[.)])\s/.test(block)
+  let from = blocks.length - 1
+  while (from > 0 && isList(blocks[from]!)) from -= 1
+  const lines = blocks.slice(from).join('\n').split('\n').map(line => line.trim())
+  for (const line of lines.reverse()) {
+    if (!line || /^(?:[>|]|#{1,6}\s)/.test(line)) continue
+    const sentences = line.replace(/\*\*|__/g, '').replace(/^(?:[-*•]|\d+[.)])\s+/, '').split(/(?<=[.!?？])\s+/)
+    for (const sentence of sentences.reverse()) {
+      const question = sentence.trim()
+      if (question.length > 400 || /^(?:예시|예제|예를 들어|질문 예|가령|example:|e\.g\.:|[“‘"'`(])/i.test(question)) continue
+      if (/(?:까요|시겠어요|시겠습니까|실래요)[?？]$/.test(question) ||
+          /^(?:should i|shall i|do you want|would you like|want me to|which)\b.*\?$/i.test(question)) return question
+    }
+  }
 }
 
 async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], paths: Map<string, Workspace>,
@@ -262,7 +290,7 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     if (validSettings(value)) settings = value
   }).catch(() => {
     // The saved choice may be off, so never send anything on a guess.
-    settings = { ...defaults, autoDone: false }
+    settings = { ...defaults, auto: false, autoDone: false }
     orca.log('AI 설정을 읽지 못해 자동 분석을 껐습니다.')
   })
   const activityReady = loadActivity()

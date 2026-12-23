@@ -38,7 +38,7 @@ export type CatalogModel = {
   defaultEffort?: string
 }
 export type ModelCatalog = Record<Model['provider'], CatalogModel[]>
-/** `auto` covers decision cards and `autoDone` completion summaries, which run unless turned off. */
+/** `auto` covers decision cards and `autoDone` completion summaries. Both run unless turned off. */
 export type Settings = { needs: Model; done: Model; auto: boolean; autoDone?: boolean }
 
 export function automatic(settings: Settings, kind: BoardItem['kind']): boolean {
