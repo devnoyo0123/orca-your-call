@@ -21,7 +21,14 @@ export function findChatTab(tree: string, title: string): number | null {
 export function cli(...args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile('/Applications/Orca.app/Contents/Resources/bin/orca', [...args, '--json'],
-      { timeout: 4000 }, (error, stdout) => error ? reject(error) : resolve(stdout))
+      { timeout: 4000 }, (error, stdout) => {
+        // agent wait exits 1 for unavailable/refused receipts and 2 while
+        // pending. Its JSON distinguishes these from a failed CLI invocation.
+        const waitStatus = args[0] === 'agent' && args[1] === 'wait' &&
+          error && 'code' in error && (error.code === 1 || error.code === 2) && stdout.trim()
+        if (error && !waitStatus) reject(error)
+        else resolve(stdout)
+      })
   })
 }
 
@@ -83,13 +90,24 @@ function computer(session: string, action: string, ...args: string[]): Promise<s
 }
 
 export async function focusChat(title: string, stillActive: () => Promise<boolean>): Promise<boolean> {
+  // The workspace may still be drawing its tabs just after it opens.
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (attempt) await new Promise(resolve => setTimeout(resolve, 400))
+    const clicked = await clickTab(title, stillActive)
+    if (clicked !== undefined) return clicked
+  }
+  return false
+}
+
+/** Undefined means the tab was not ready and nothing was clicked. */
+async function clickTab(title: string, stillActive: () => Promise<boolean>): Promise<boolean | undefined> {
   const session = `my-board-${Date.now()}`
   const state = JSON.parse(await computer(session, 'get-app-state', '--query', 'sortable'))
   const snapshot = state.result?.snapshot
   const windowId = snapshot?.window?.id
-  if (!Number.isInteger(windowId) || snapshot.truncation?.truncated) return false
+  if (!Number.isInteger(windowId) || snapshot.truncation?.truncated) return
   const index = findChatTab(snapshot.treeText, title)
-  if (index === null || !await stillActive()) return false
+  if (index === null || !await stillActive()) return
   const click = await computer(session, 'click', '--window-id', String(windowId), '--element-index', String(index))
   return JSON.parse(click).ok === true
 }

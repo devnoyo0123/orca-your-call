@@ -116,7 +116,7 @@ test('Codex prompts ignore completed turns, normal text, newer messages and inco
   assert.equal(await pendingPrompt({ ...codex, agent: 'claude' }, run), undefined)
   const decision = { ...codex, decisionQuestion: '진행할까요?' }
   assert.equal(await pendingPrompt(decision, run), undefined)
-  assert.deepEqual(await replyChat(decision, '보류', run), { accepted: true })
+  assert.equal((await replyChat(decision, '보류', run)).accepted, true)
 })
 
 test('a verified Codex selection is scoped to the last question in the latest turn', async () => {

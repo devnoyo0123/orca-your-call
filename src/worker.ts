@@ -2,10 +2,14 @@
 // does not ask for `terminal:send`, so Orca refuses any attempt to type into one.
 import { focusChat, listChats, modelCatalog } from './chat'
 import type { OrcaWorkerApi } from 'orca/worker'
-import type { Board, BoardItem, Settings, Model, Report } from './protocol'
+import type { Board, BoardItem, DecisionActivity, DirectDecision, Settings, Model, Report } from './protocol'
+import { readDirect, readClarification } from './direct'
+import { clarificationText, threadStore, validExchanges, type Thread } from './threads'
+import { readResult, validTracking, type Tracking } from './results'
 import { validEffort } from './effort'
-import { analyze } from './analysis'
-import { readChat, replyChat, pendingPrompt, verifySelection, selectionApplies } from './conversation'
+import { findResumable } from './resume'
+import { analyze, redact } from './analysis'
+import { readChat, replyChat, pendingPrompt, selectionAnchor, verifySelection, selectionApplies } from './conversation'
 import { readChoices, clickChoice, matchesLabels } from './choices'
 
 const defaults: Settings = {
@@ -23,14 +27,26 @@ function validSettings(value: unknown): value is Settings {
   return typeof settings?.auto === 'boolean' && validModel(settings.needs) && validModel(settings.done)
 }
 
-const defaultsServices = { analyze, readChat, replyChat, listChats, pendingPrompt, verifySelection, selectionApplies, readChoices, clickChoice }
+const defaultsServices = { readResult, readDirect, readClarification, analyze, readChat, replyChat, listChats, pendingPrompt, selectionAnchor, verifySelection, selectionApplies, readChoices, clickChoice, focusChat, findResumable }
 type Services = typeof defaultsServices
 type Workspace = { path: string; worktreeId: string }
 type Selection = NonNullable<BoardItem['selection']>
 type Analysis = { analyzing?: boolean; report?: Report; analysisError?: string }
+type ActivityTarget = { workspaceId: string; worktreeId: string; orcaSessionId: string }
+type StoredDecision = { entry: DecisionActivity; target?: ActivityTarget; tracking?: Tracking; resultChecked?: true }
+type FollowUp = NonNullable<DecisionActivity['followUp']>
+type Inventory = Awaited<ReturnType<typeof listChats>>
+type CompletionContext = NonNullable<DecisionActivity['context']>
 let stop: (() => void) | undefined
 
 const DISMISSED = 'dismissed'
+const ACTIVITY = 'decisionActivity'
+const ACTIVITY_LIMIT = 20
+const TRACKING_WINDOW = 24 * 60 * 60 * 1000
+const RESULT_RETRIES = [1500, 4000, 10000, 30000, 90000]
+// Leave room for the current board in Orca's event payload.
+const ACTIVITY_BYTES = 48 * 1024
+const CONTEXT_LIMIT = 1500
 const DEBOUNCE_MS = 400
 const PARALLEL = 4
 const READ_LINES = 80
@@ -41,6 +57,50 @@ let timer: ReturnType<typeof setTimeout> | undefined
 async function dismissedKeys(orca: OrcaWorkerApi): Promise<string[]> {
   const value = await orca.storage.get(DISMISSED)
   return Array.isArray(value) ? value.filter((key): key is string => typeof key === 'string') : []
+}
+
+function validDecision(value: unknown): value is StoredDecision {
+  const record = value as StoredDecision | null
+  const entry = record?.entry
+  const target = record?.target
+  const context = entry?.context
+  const result = entry?.followUp
+  return !!entry && typeof entry.id === 'string' && typeof entry.at === 'number' && Number.isFinite(new Date(entry.at).getTime()) &&
+    ['reply', 'selection', 'dismissed'].includes(entry.kind) &&
+    ['accepted', 'verified', 'unconfirmed', 'notSent', 'dismissed', 'acknowledged'].includes(entry.status) &&
+    typeof entry.title === 'string' && (entry.project === null || typeof entry.project === 'string') &&
+    typeof entry.workspace === 'string' && (entry.question === undefined || typeof entry.question === 'string') &&
+    (entry.clarifications === undefined || validExchanges(entry.clarifications)) &&
+    (result === undefined || (!!result && ['pending', 'working', 'waiting', 'reported', 'failed', 'unknown'].includes(result.state) &&
+      Number.isFinite(new Date(result.at).getTime()) && (result.text === undefined || typeof result.text === 'string'))) &&
+    (record?.tracking === undefined || validTracking(record.tracking)) &&
+    (entry.answer === undefined || typeof entry.answer === 'string') &&
+    (context === undefined || (entry.status === 'acknowledged' && !!context &&
+      ['summary', 'chat', 'terminal'].includes(context.kind) && typeof context.text === 'string' &&
+      !!context.text.trim() && context.text.length <= CONTEXT_LIMIT)) &&
+    (target === undefined || (!!target && typeof target.workspaceId === 'string' &&
+      typeof target.worktreeId === 'string' && typeof target.orcaSessionId === 'string'))
+}
+
+function completionExcerpt(kind: CompletionContext['kind'], content: string): CompletionContext | undefined {
+  const filtered = redact(content)
+  const text = (kind === 'terminal' ? tail(filtered.split('\n')) : filtered).trim()
+  if (!text) return
+  if (text.length <= CONTEXT_LIMIT) return { kind, text }
+  const limit = CONTEXT_LIMIT - 2
+  return { kind, text: kind === 'terminal' ? '…\n' + text.slice(-limit) : text.slice(0, limit) + '\n…' }
+}
+
+function recentActivity(records: StoredDecision[]): StoredDecision[] {
+  const kept: StoredDecision[] = []
+  const encoder = new TextEncoder()
+  let bytes = 2 // JSON array brackets
+  for (const record of records.sort((a, b) => b.entry.at - a.entry.at).slice(0, ACTIVITY_LIMIT)) {
+    bytes += encoder.encode(JSON.stringify(record)).length + 1
+    if (bytes > ACTIVITY_BYTES) break
+    kept.push(record)
+  }
+  return kept
 }
 
 /** The last lines with text, without the blank rows a terminal pads its screen with. */
@@ -63,7 +123,8 @@ export function decisionQuestion(message?: string | null): string | undefined {
       /(?:알려|말씀해|선택해|답해|답변해|입력해|정해|골라)\s*(?:주세요|주십시오|주시면 됩니다)[.!]?$/.test(question)) return question
 }
 
-async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], paths: Map<string, Workspace>): Promise<Board> {
+async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], paths: Map<string, Workspace>,
+  completions: Map<string, CompletionContext>, threads: ReturnType<typeof threadStore>): Promise<{ board: Board; inventory: Inventory }> {
   const list = await orca.host.call('workspace.list', { includeStatus: true })
   let incomplete = list.truncated || list.statusTruncated === true
   // Native chats can remain open after a workspace's last terminal closes.
@@ -104,12 +165,18 @@ async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], pa
         for (const agent of sessions) {
           if (agent.state === 'working') {
             working += 1
-            continue
+            if (!threads.find({ workspaceId: entry.id, orcaSessionId: agent.orcaSessionId })) continue
           }
           const identity = agent.orcaSessionId ?? agent.terminalId ?? agent.sessionId ?? `${entry.id}/${agent.title ?? ''}`
           const question = agent.state === 'done' && agent.orcaSessionId ? decisionQuestion(agent.lastAssistantMessage) : undefined
+          const key = `${identity}@${agent.state}@${agent.stateStartedAt}`
+          if (agent.state === 'done' && agent.orcaSessionId && agent.lastAssistantMessage) {
+            const context = completionExcerpt('chat', agent.lastAssistantMessage)
+            if (context) completions.set(key, context)
+          }
           items.push({
-            key: `${identity}@${agent.state}@${agent.stateStartedAt}`,
+            key,
+            ...(agent.state === 'working' ? { askPending: true } : {}),
             kind: agent.state === 'done' && !question ? 'done' : 'needs',
             ...(question ? { decisionQuestion: question } : {}),
             ...(agent.state === 'waiting' && agent.lastAssistantMessage?.trim()
@@ -135,12 +202,7 @@ async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], pa
   }
   await Promise.all(Array.from({ length: PARALLEL }, drain))
 
-  // Needs a person first and longest wait on top; finished ones newest first.
-  items.sort((a, b) => {
-    if (a.kind !== b.kind) return a.kind === 'needs' ? -1 : 1
-    return a.kind === 'needs' ? a.since - b.since : b.since - a.since
-  })
-  return { items, working, incomplete }
+  return { board: { items, working, incomplete }, inventory: chats ? await chats : [] }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -149,22 +211,39 @@ export default function activate(orca: OrcaWorkerApi): void {
 
 export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {}): void {
   const services = { ...defaultsServices, ...overrides }
+  const threads = threadStore(orca)
+  const directChecks = new Map<string, DirectDecision | undefined>()
+  const asking = new Set<string>()
   // Keep the verified receipt through the intervening working state, then bind
   // it to just the first completion for this session.
   const receipts = new Map<string, { selection: Selection; doneKey?: string }>()
   let choosing: Promise<boolean> | undefined
   let loading = false
   let settings = defaults
-  const ready = orca.storage.get('settings').then((value) => {
+  let activity: StoredDecision[] = []
+  let activityLoaded = false
+  let activityUnavailable = false
+  let activitySerial = 0
+  const resultRetries = new Map<string, { attempts: number; after: number }>()
+  let resultTimer: ReturnType<typeof setTimeout> | undefined
+  const settingsReady = orca.storage.get('settings').then((value) => {
     if (validSettings(value)) settings = value
   }).catch(() => orca.log('AI 설정을 읽지 못해 자동 분석을 껐습니다.'))
+  const activityReady = loadActivity()
+  const ready = Promise.all([settingsReady, activityReady, threads.ready])
+  let activityWrites = activityReady
+  let dismissWrites = Promise.resolve()
   let paths = new Map<string, Workspace>()
+  let completions = new Map<string, CompletionContext>()
   const replies = new Set<string>()
   let hiddenCards = new Set<string>()
   const analyses = new Map<string, Analysis>()
   const queue: Array<() => Promise<void>> = []
   let active = 0
+  let stopped = false
   stop = () => {
+    stopped = true
+    clearTimeout(resultTimer)
     queue.length = 0
     analyses.clear()
   }
@@ -172,16 +251,199 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
   let running: Promise<Board> | null = null
   let stale = false
 
+  function withDismissals<T>(operation: () => Promise<T>): Promise<T> {
+    const update = dismissWrites.then(operation)
+    dismissWrites = update.then(() => {}, () => {})
+    return update
+  }
+
+  async function loadActivity(): Promise<void> {
+    try {
+      const saved = await orca.storage.get(ACTIVITY)
+      const valid = Array.isArray(saved) ? saved.filter(validDecision) : []
+      activity = recentActivity([...activity, ...valid])
+      activityLoaded = true
+      activityUnavailable = false
+      // This load runs inside the activity write queue. Only migrate a fully readable history.
+      if (Array.isArray(saved) && valid.length === saved.length && valid.length > ACTIVITY_LIMIT && activity.length) {
+        await orca.storage.set(ACTIVITY, activity).catch(() => {
+          activityUnavailable = true
+          orca.log('최근 결정 기록을 정리하지 못했습니다.')
+        })
+      }
+    } catch {
+      activityUnavailable = true
+      orca.log('최근 결정 기록을 읽지 못했습니다.')
+    }
+  }
+
+  // Follow-up reads happen outside this queue. Merge by record identity so
+  // a delayed response cannot undo a concurrent reply or revive an evicted row.
+  function saveActivity(update: () => StoredDecision[]) {
+    activityWrites = activityWrites.then(async () => {
+      if (!activityLoaded) await loadActivity()
+      const updated = recentActivity(update())
+      if (!updated.length) {
+        activityUnavailable = true
+        return
+      }
+      activity = updated
+      if (activityLoaded) {
+        await orca.storage.set(ACTIVITY, activity)
+        activityUnavailable = false
+      }
+    }).catch(() => {
+      activityUnavailable = true
+      orca.log('최근 결정 기록을 저장하지 못했습니다.')
+    })
+    return activityWrites
+  }
+
+  function recordDecision(item: BoardItem, at: number,
+    decision: Pick<DecisionActivity, 'kind' | 'status' | 'question' | 'answer' | 'context'>,
+    tracking?: Tracking): Promise<void> {
+    const { workspaceId, orcaSessionId } = item
+    const worktreeId = paths.get(workspaceId)?.worktreeId
+    const target = orcaSessionId && worktreeId ? { workspaceId, worktreeId, orcaSessionId } : undefined
+    return saveActivity(() => {
+      let id: string
+      do { id = `${at}-${++activitySerial}` } while (activity.some(record => record.entry.id === id))
+      const entry: DecisionActivity = {
+        id, at, ...decision, ...(item.clarifications ? { clarifications: item.clarifications } : {}),
+        title: (item.chatTitle || item.title).slice(0, 300),
+        project: item.project?.slice(0, 300) ?? null, workspace: item.workspace.slice(0, 300), canOpen: !!target
+      }
+      const record: StoredDecision = { entry, ...(target ? { target } : {}) }
+      if (tracking && target) {
+        record.tracking = tracking
+        entry.followUp = { state: 'pending', at }
+      }
+      return [record, ...activity]
+    }).then(() => {
+      // The answer itself has already been attempted. A panel update is best effort.
+      try {
+        if (all) orca.panels.post('board.changed', visible(all))
+      } catch {
+        orca.log('최근 결정 기록을 표시하지 못했습니다.')
+      }
+    })
+  }
+
+  async function updateResults(board: Board, inventory: Inventory) {
+    clearTimeout(resultTimer)
+    await activityWrites
+    const now = Date.now()
+    const changes = new Map<StoredDecision, FollowUp>()
+    const checked = new Set<string>()
+    const pending = new Set<string>()
+    let nextCheck = Infinity
+
+    function retry(record: StoredDecision) {
+      const { id } = record.entry
+      const attempts = resultRetries.get(id)?.attempts ?? 0
+      const delay = RESULT_RETRIES[attempts]
+      if (delay === undefined) {
+        changes.set(record, { state: 'unknown', at: now })
+        return
+      }
+      resultRetries.set(id, { attempts: attempts + 1, after: Date.now() + delay })
+      nextCheck = Math.min(nextCheck, delay)
+      pending.add(id)
+    }
+
+    const reads: Array<() => Promise<void>> = []
+    for (const record of activity) {
+      const { entry, target, tracking } = record
+      if (!target || !((entry.kind === 'reply' && entry.status === 'accepted') ||
+        (entry.kind === 'selection' && entry.status === 'verified'))) continue
+      const { workspaceId, worktreeId, orcaSessionId } = target
+      const superseded = checked.has(orcaSessionId)
+      checked.add(orcaSessionId)
+      const remaining = entry.at + TRACKING_WINDOW - now
+      // Legacy replies have no receipt ID. Only the full transcript can prove
+      // them, and only when a corresponding decision and answer were recorded.
+      // Older workers dropped the receipt after exhausting retries. Check those
+      // rows once, only if the session hasn't advanced since the failed lookup.
+      const recover = entry.followUp?.state === 'unknown' && !record.resultChecked
+      const legacy = (!entry.followUp || recover) && !tracking && entry.kind === 'reply' && entry.question && entry.answer
+      if (!legacy && !tracking) continue
+      if (remaining <= 0 || superseded) {
+        if (tracking) changes.set(record, { state: 'unknown', at: now })
+        continue
+      }
+      // Refresh events from unrelated chats must not consume the retry budget.
+      const retryAfter = resultRetries.get(entry.id)?.after
+      if (retryAfter && retryAfter > now) {
+        nextCheck = Math.min(nextCheck, retryAfter - now, remaining)
+        pending.add(entry.id)
+        continue
+      }
+      const matches = inventory.filter(chat => chat.orcaSessionId === orcaSessionId)
+      const chat = matches[0]
+      if (legacy && (!chat || chat.state !== 'done' || chat.updatedAt <= entry.at)) continue
+      if (recover && chat && chat.updatedAt > entry.followUp!.at) continue
+      if (!chat || !paths.has(workspaceId)) {
+        retry(record)
+        continue
+      }
+      if (matches.length !== 1 || (chat.hostId && chat.hostId !== 'local') ||
+          chat.worktreeId !== worktreeId || paths.get(workspaceId)?.worktreeId !== worktreeId) {
+        changes.set(record, { state: 'unknown', at: now })
+        continue
+      }
+      const proof = tracking ?? { since: entry.at }
+      if (chat.updatedAt <= proof.since) {
+        nextCheck = Math.min(nextCheck, remaining)
+        continue
+      }
+      if (chat.state !== 'done') {
+        const state = chat.state === 'working' ? 'working' : 'waiting'
+        if (entry.followUp?.state !== state) changes.set(record, { state, at: now })
+        nextCheck = Math.min(nextCheck, remaining)
+        continue
+      }
+      const item = board.items.find(row => row.orcaSessionId === orcaSessionId &&
+        row.workspaceId === workspaceId && row.since === chat.updatedAt)
+      if (!item) {
+        retry(record)
+        continue
+      }
+      reads.push(async () => {
+        try {
+          changes.set(record, await services.readResult(item, entry, proof))
+        } catch {
+          retry(record)
+        }
+      })
+    }
+    await Promise.all(Array.from({ length: PARALLEL }, async () => {
+      for (let read = reads.shift(); read; read = reads.shift()) await read()
+    }))
+    for (const id of resultRetries.keys()) if (!pending.has(id)) resultRetries.delete(id)
+    if (!stopped && Number.isFinite(nextCheck)) resultTimer = setTimeout(schedule, nextCheck)
+    if (!changes.size) return
+    await saveActivity(() => activity.map(record => {
+      const followUp = changes.get(record)
+      if (!followUp) return record
+      const active = followUp.state === 'working' || followUp.state === 'waiting'
+      return {
+        entry: { ...record.entry, followUp }, target: record.target,
+        ...(followUp.state === 'unknown' ? { resultChecked: true as const } : {}),
+        ...(active && record.tracking ? { tracking: record.tracking } : {})
+      }
+    }))
+  }
+
   function visible(board: Board): Board {
     const items = board.items
       .filter((item) => !hiddenCards.has(item.key))
       .map((item) => ({ ...item, ...analyses.get(item.key), canReply: !!item.canReply && !item.prompt && !replies.has(item.key) }))
-    return { ...board, items, settings }
+    return { ...board, items, settings, activity: activity.map(({ entry, target }) => ({ ...entry, canOpen: !!target })), activityUnavailable }
   }
 
   async function publish(board: Board): Promise<Board> {
     const shown = visible(board)
-    const waiting = shown.items.filter((item) => item.kind === 'needs').length
+    const waiting = shown.items.filter((item) => item.kind === 'needs' && !item.askPending).length
     orca.panels.post('board.changed', shown)
     // The status bar exists only in the desktop app; the board works without it.
     await orca.host
@@ -195,6 +457,22 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     if (!item.terminalId) return ''
     const { lines } = await orca.host.call('terminal.read', { terminalId: item.terminalId, maxLines: READ_LINES })
     return tail(lines, count)
+  }
+
+  async function terminalCompletion({ terminalId, workspaceId, agent, since }: BoardItem) {
+    if (!terminalId) return
+    const stillCompleted = async () => {
+      const matches = (await orca.host.call('agents.list', { workspaceId })).agents.filter(row => row.terminalId === terminalId)
+      const [current] = matches
+      return matches.length === 1 && current?.state === 'done' && current.stateStartedAt === since && current.agent === agent
+    }
+    try {
+      if (!await stillCompleted()) return
+      const { lines } = await orca.host.call('terminal.read', { terminalId, maxLines: READ_LINES })
+      if (await stillCompleted()) return completionExcerpt('terminal', lines.join('\n'))
+    } catch {
+      // A missing terminal or stale turn must not prevent acknowledgment.
+    }
   }
 
   function drainQueue(): void {
@@ -238,9 +516,68 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     return (await orca.host.call('workspace.readContext', {}))?.workspaceId === item.workspaceId
   }
 
-  async function enrich(item: BoardItem) {
+  function applyThread(item: BoardItem, thread: Thread, answer?: string) {
+    item.kind = 'needs'
+    item.decisionQuestion = thread.decision
+    if (thread.direct) item.direct = thread.direct
+    item.clarifications = thread.exchanges.slice()
+    if (answer) {
+      const last = item.clarifications.at(-1)!
+      item.clarifications[item.clarifications.length - 1] = { ...last, answer }
+    } else {
+      item.askPending = true
+      item.canReply = false
+    }
+  }
+
+  async function closeThread(id: string) {
+    await threads.replace(id).catch(() => orca.log('되묻기 기록을 정리하지 못했습니다.'))
+  }
+
+  async function readDecision(item: BoardItem, preview?: CompletionContext) {
+    const thread = threads.find(item)
+    const previous = all?.items.find(entry => entry.key === item.key && entry.workspaceId === item.workspaceId)
+    if (thread && (item.askPending || item.since >= thread.since)) {
+      if (item.askPending || item.since === thread.since) {
+        applyThread(item, thread)
+        return
+      }
+      try {
+        const answer = previous?.clarifications?.at(-1)?.answer ??
+          await services.readClarification(item, clarificationText(thread))
+        if (answer) {
+          applyThread(item, thread, completionExcerpt('chat', answer)?.text)
+          return
+        }
+      } catch {
+        applyThread(item, thread)
+        return
+      }
+      // A different user message or a fresh decision supersedes this exchange.
+      if (threads.find(item) === thread) await closeThread(thread.session)
+    }
+    if (!preview?.text.startsWith('[orca-decision]')) return
+    try {
+      const direct = directChecks.has(item.key) ? directChecks.get(item.key) : await services.readDirect(item)
+      directChecks.set(item.key, direct)
+      if (direct) {
+        item.kind = 'needs'
+        item.direct = direct
+        item.decisionQuestion = direct.question
+      }
+    } catch {
+      // Retry transient transcript reads on the next refresh.
+      item.canReply = false
+    }
+  }
+
+  async function enrich(item: BoardItem, preview?: CompletionContext) {
     const id = item.orcaSessionId
     if (!id) return
+    if (item.kind === 'done' || item.decisionQuestion || item.askPending) {
+      await readDecision(item, preview)
+      if (item.askPending) return
+    }
     const receipt = receipts.get(id)
     if (item.kind === 'done' || item.decisionQuestion) {
       if (!receipt) return
@@ -279,45 +616,61 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
   async function run(): Promise<Board> {
     await ready
     let board: Board
+    let inventory: Inventory
     let nextPaths: Map<string, Workspace>
+    let nextCompletions: Map<string, CompletionContext>
     do {
       stale = false
       nextPaths = new Map()
-      board = await collect(orca, services.listChats, nextPaths)
+      nextCompletions = new Map()
+      const collected = await collect(orca, services.listChats, nextPaths, nextCompletions, threads)
+      board = collected.board
+      inventory = collected.inventory
       // A fast completion can race the UI confirmation. Do not summarize until
       // the click receipt has either matched or failed.
       if (choosing) await choosing.catch(() => false)
       const pending = board.items.filter(item => item.orcaSessionId)
       await Promise.all(Array.from({ length: PARALLEL }, async () => {
-        for (let item = pending.shift(); item; item = pending.shift()) await enrich(item)
+        for (let item = pending.shift(); item; item = pending.shift()) await enrich(item, nextCompletions.get(item.key))
       }))
     } while (stale)
-    const hidden = await dismissedKeys(orca)
-    hiddenCards = new Set(hidden)
+    // Needs a person first and longest wait on top; finished ones newest first.
+    board.items.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'needs' ? -1 : 1
+      return a.kind === 'needs' ? a.since - b.since : b.since - a.since
+    })
+    const live = new Set(board.items.map(item => item.key))
+    for (const key of directChecks.keys()) if (!live.has(key)) directChecks.delete(key)
+    await withDismissals(async () => {
+      const hidden = await dismissedKeys(orca)
+      // Forget dismissals only after an inventory that can account for every card.
+      const kept = board.incomplete ? hidden : hidden.filter(key => live.has(key))
+      if (kept.length !== hidden.length) await orca.storage.set(DISMISSED, kept)
+      hiddenCards = new Set(kept)
+    })
     const previous = all
     all = board
     paths = nextPaths
-    const live = new Set(board.items.map((item) => item.key))
+    completions = nextCompletions
     for (const key of analyses.keys()) if (!live.has(key)) analyses.delete(key)
     if (!board.incomplete) {
-      // Forget dismissals of states that are over.
       for (const key of replies) if (!live.has(key)) replies.delete(key)
-      const kept = hidden.filter((key) => live.has(key))
-      if (kept.length !== hidden.length) await orca.storage.set(DISMISSED, kept)
       // Treat the initial snapshot as a baseline, never an automatic backlog.
       if (settings.auto && previous && !previous.incomplete) {
         const seen = new Set(previous.items.map((item) => item.key))
         for (const item of board.items) {
-          if (!seen.has(item.key) && !kept.includes(item.key) && (item.orcaSessionId || item.terminalId)) enqueue(item)
+          if (item.direct || item.clarifications) continue
+          if (!seen.has(item.key) && !hiddenCards.has(item.key) && (item.orcaSessionId || item.terminalId)) enqueue(item)
         }
       }
     }
+    await updateResults(board, inventory)
     const shown = await publish(board)
     drainQueue()
     return shown
   }
 
-  /** One collection at a time; a request during one makes it read again before answering. */
+  /** Coalesce status changes during collection and late result verification. */
   function refresh(): Promise<Board> {
     if (running) {
       stale = true
@@ -325,11 +678,14 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     }
     running = run().finally(() => {
       running = null
+      // A refresh during persistence, result lookup, or publication came after the collection loop.
+      if (stale) schedule()
     })
     return running
   }
 
   function schedule(): void {
+    if (stopped) return
     clearTimeout(timer)
     timer = setTimeout(() => {
       refresh().catch((error: unknown) => orca.log(`refresh failed: ${String(error)}`))
@@ -417,14 +773,24 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
       throw Object.assign(new Error('선택지가 바뀌었습니다. 다시 확인해 주세요.'), { code: 'conflict' })
     }
     const answer = prompt.options[index]!
+    const at = Date.now()
+    let tracking: Tracking | undefined
+    let status: DecisionActivity['status'] = 'notSent'
     choosing = (async () => {
       if (!await openQuestion(item)) return false
+      const anchor = await services.selectionAnchor(item).catch(() => undefined)
+      status = 'unconfirmed'
       const clicked = await services.clickChoice(title, question, prompt.options, index,
         async () => await currentQuestion(item, prompt.options) && await isActive(item))
-      if (!clicked) return false
+      if (!clicked) {
+        status = 'notSent'
+        return false
+      }
       replies.add(key)
       if (!await services.verifySelection(item, question, answer, prompt.options)) return false
       receipts.set(id, { selection: { question, answer } })
+      tracking = { since: item.since, ...(anchor ? { anchor } : {}) }
+      status = 'verified'
       return true
     })()
     try {
@@ -434,29 +800,93 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     } finally {
       choosing = undefined
       schedule()
+      await recordDecision(item, at, { kind: 'selection', status, question, answer }, tracking)
+    }
+  })
+
+  orca.panels.handle('board.ask', async ({ key, text }) => {
+    const item = find(key)
+    const id = item.orcaSessionId
+    if (!id || !item.canReply || !item.decisionQuestion || item.prompt || replies.has(key) || asking.has(id)) {
+      throw Object.assign(new Error('현재 되물을 수 없는 질문입니다.'), { code: 'conflict' })
+    }
+    if (typeof text !== 'string' || !text.trim() || text.length > 1000 || text.includes('\0')) {
+      throw Object.assign(new Error('되묻기는 1~1,000자로 작성해 주세요.'), { code: 'invalid_params' })
+    }
+    const previous = threads.find(item)
+    const thread: Thread = {
+      session: id, workspace: item.workspaceId, since: item.since, decision: item.decisionQuestion,
+      ...(item.direct ? { direct: item.direct } : {}),
+      exchanges: [...(item.clarifications ?? []).slice(-3), { question: text.trim() }],
+      token: crypto.randomUUID()
+    }
+    asking.add(id)
+    replies.add(key)
+    try {
+      // Write before dispatch so a fast answer can be matched even after a restart.
+      await threads.replace(id, thread)
+      if (find(key).workspaceId !== item.workspaceId) {
+        throw Object.assign(new Error('작업 공간이 변경되었습니다.'), { code: 'conflict' })
+      }
+      const result = await services.replyChat(item, clarificationText(thread))
+      if (!result.accepted) await threads.replace(id, previous)
+      return { accepted: result.accepted }
+    } catch (error) {
+      const uncertain = error && typeof error === 'object' && 'deliveryUnknown' in error && error.deliveryUnknown
+      if (!uncertain && threads.find(item) === thread) await threads.replace(id, previous)
+      throw error
+    } finally {
+      asking.delete(id)
+      if (threads.find(item) !== thread) replies.delete(key)
+      schedule()
     }
   })
 
   orca.panels.handle('board.reply', async ({ key, text }) => {
     const item = find(key)
-    if (!item.canReply || item.prompt || replies.has(key)) {
+    if (!item.canReply || item.prompt || replies.has(key) || (item.orcaSessionId && asking.has(item.orcaSessionId))) {
       throw Object.assign(new Error('이미 전송했거나 답장할 수 없는 세션입니다.'), { code: 'conflict' })
     }
     if (typeof text !== 'string' || !text.trim() || text.length > 2000) {
       throw Object.assign(new Error('답장은 1~2,000자로 입력해 주세요.'), { code: 'invalid_params' })
     }
+    const at = Date.now()
+    const message = text.trim()
+    const question = item.decisionQuestion
+    let tracking: Tracking | undefined
+    let status: DecisionActivity['status'] = 'notSent'
     replies.add(key)
     try {
-      const answer = await services.replyChat(item, text)
-      if (!answer.accepted) replies.delete(key)
-      return answer
+      const answer = item.clarifications && question
+        ? await services.replyChat(item, '원래 결정: ' + question + '\n최종 답변: ' + message, undefined, 4000)
+        : await services.replyChat(item, message)
+      if (answer.accepted && item.clarifications && item.orcaSessionId) {
+        await closeThread(item.orcaSessionId)
+      }
+      status = answer.accepted ? 'accepted' : 'notSent'
+      if (answer.accepted) {
+        tracking = { since: item.since, ...(answer.requestId ? { requestId: answer.requestId } : {}),
+          ...(answer.anchor ? { anchor: answer.anchor } : {}) }
+      } else replies.delete(key)
+      return { accepted: answer.accepted }
     } catch (error) {
+      if (error && typeof error === 'object' && 'deliveryUnknown' in error && error.deliveryUnknown === true) {
+        status = 'unconfirmed'
+      }
       replies.delete(key)
       throw error
     } finally {
       schedule()
+      await recordDecision(item, at, { kind: 'reply', status, ...(question ? { question } : {}), answer: message }, tracking)
     }
   })
+
+  async function focusSession(workspaceId: string, title: string) {
+    return { opened: await services.focusChat(title, async () =>
+      (await orca.host.call('workspace.readContext', {}))?.workspaceId === workspaceId
+    ) }
+  }
+
   orca.panels.handle('board.open', async ({ key }) => {
     const { terminalId, workspaceId, chatTitle, sessionId, orcaSessionId } = find(key)
     if (terminalId) return { opened: (await orca.host.call('terminal.focus', { terminalId })).focused }
@@ -477,20 +907,76 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
           return { opened: false }
         }
       }
-      return { opened: await focusChat(chatTitle, async () =>
-        (await orca.host.call('workspace.readContext', {}))?.workspaceId === workspaceId
-      ) }
+      return await focusSession(workspaceId, chatTitle)
     } catch {
       // CLI errors can include the accessibility tree. Keep its contents out of logs.
       return { opened: false }
     }
   })
+
+  orca.panels.handle('board.openActivity', async ({ id }) => {
+    await activityReady
+    const target = activity.find(record => record.entry.id === id)?.target
+    const workspace = target && paths.get(target.workspaceId)
+    if (!target || workspace?.worktreeId !== target.worktreeId) return { opened: false }
+    let step = 'list'
+    try {
+      const chats = (await services.listChats()).filter(chat => !chat.hostId || chat.hostId === 'local')
+      const matches = chats.filter(chat => chat.orcaSessionId === target.orcaSessionId)
+      const chat = matches[0]
+      if (!chat) {
+        step = 'find'
+        const session = await services.findResumable(target.orcaSessionId, workspace.path)
+        if (!session) return { opened: false, reason: 'missing' as const }
+        step = 'resume'
+        const { terminalId } = await orca.host.call('agent.resume', { workspaceId: target.workspaceId, ...session })
+        step = 'focus'
+        return { opened: (await orca.host.call('terminal.focus', { terminalId })).focused }
+      }
+      if (matches.length !== 1 || !chat.title || chat.worktreeId !== target.worktreeId ||
+          chats.some(other => other !== chat && other.worktreeId === chat.worktreeId && other.title === chat.title)) {
+        return { opened: false }
+      }
+      step = 'open'
+      const { opened } = await orca.host.call('workspace.open', { workspaceId: target.workspaceId })
+      if (!opened) return { opened: false }
+      step = 'tab'
+      const focused = await focusSession(target.workspaceId, chat.title)
+      if (!focused.opened) orca.log('원래 세션 열기 실패: tab')
+      return focused
+    } catch (error) {
+      // Log only the step and code. CLI errors can include conversation text.
+      const code = (error as { code?: unknown } | null)?.code
+      orca.log(`원래 세션 열기 실패: ${step}${typeof code === 'string' ? ' ' + code : ''}`)
+      return { opened: false }
+    }
+  })
+
   orca.panels.handle('board.dismiss', async ({ key }) => {
-    const item = find(key)
-    if (item.kind === 'done' || item.decisionQuestion) {
+    const at = Date.now()
+    const dismissal = await withDismissals(async () => {
+      const item = find(key)
+      if (item.askPending || replies.has(key)) throw Object.assign(new Error('답변을 기다리고 있습니다.'), { code: 'conflict' })
+      if (item.kind !== 'done' && !item.decisionQuestion) return
+      const report = item.kind === 'done' ? analyses.get(key)?.report : undefined
+      const context = report ? completionExcerpt('summary', [report.summary, report.verification && `검증 · ${report.verification}`]
+        .filter(Boolean).join('\n\n')) : undefined
       await orca.storage.set(DISMISSED, [...hiddenCards, key])
       hiddenCards.add(key)
       analyses.delete(key)
+      return { item, snapshot: context ?? completions.get(key) }
+    })
+    if (dismissal) {
+      const { item, snapshot } = dismissal
+      if (item.clarifications && item.orcaSessionId) {
+        await closeThread(item.orcaSessionId)
+      }
+      const question = item.decisionQuestion
+      const context = question ? undefined : snapshot ?? await terminalCompletion(item)
+      await recordDecision(item, at, {
+        kind: 'dismissed', status: question ? 'dismissed' : 'acknowledged', ...(question ? { question } : {}),
+        ...(context ? { context } : {})
+      })
     }
     return publish(all!)
   })

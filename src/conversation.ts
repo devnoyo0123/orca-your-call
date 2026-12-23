@@ -1,7 +1,7 @@
 import { cli, findChatTab } from './chat'
 import type { BoardItem } from './protocol'
 
-type Entry = {
+export type Entry = {
   kind: 'message' | 'approval' | 'question' | 'error' | 'tool'
   role?: string
   text?: string
@@ -16,10 +16,10 @@ function conflict(message: string) {
   return Object.assign(new Error(message), { code: 'conflict' })
 }
 
-async function history(item: BoardItem, run: typeof cli): Promise<History> {
+export async function history(item: BoardItem, run: typeof cli, limit = 32): Promise<History> {
   if (!item.orcaSessionId || item.terminalId) throw conflict('채팅 세션을 확인할 수 없습니다.')
   try {
-    const { result } = JSON.parse(await run('agent', 'read', 'orca_session_id:' + item.orcaSessionId, '--limit', '32'))
+    const { result } = JSON.parse(await run('agent', 'read', 'orca_session_id:' + item.orcaSessionId, '--limit', String(limit)))
     if (result?.kind === 'chat' && result.orcaSessionId === item.orcaSessionId && Array.isArray(result.entries)) return result
   } catch { /* CLI errors may include private conversation text. */ }
   throw conflict('대화를 읽지 못했습니다. 세션을 직접 열어 주세요.')
@@ -27,7 +27,7 @@ async function history(item: BoardItem, run: typeof cli): Promise<History> {
 
 // Codex serializes a native prompt as an assistant message, sometimes followed
 // by tools. These labels are constraints on the native form, never clickable by themselves.
-function codexQuestion(entry: Entry) {
+export function codexQuestion(entry: Entry) {
   if (entry.kind !== 'message' || entry.role !== 'assistant' || entry.shortened || !entry.text) return
   const [text, ...lines] = entry.text.trim().split(/\r?\n/)
   if (!text?.trim() || lines.length < 2 || !lines.every(line => /^- \S/.test(line))) return
@@ -121,19 +121,9 @@ export async function readChat(item: BoardItem, run = cli): Promise<string> {
   return (limited || text.length > 12000 ? '일부 대화가 생략되었습니다.\n' : '') + text.slice(-12000)
 }
 
-// Only the worker's original card supplies the target. Never use a title or model output.
-export async function replyChat(item: BoardItem, text: string, run = cli): Promise<{ accepted: boolean }> {
+export async function verifyChatState(item: BoardItem, run = cli) {
   const id = item.orcaSessionId
-  if (!id || item.terminalId) throw conflict('일반 채팅에서만 답장할 수 있습니다.')
-  if (typeof text !== 'string' || !text.trim() || text.length > 2000 || text.includes('\0') || text.trimStart().startsWith('--')) {
-    throw Object.assign(new Error('답장은 1~2000자로 작성하고 --로 시작하지 마세요.'), { code: 'invalid_params' })
-  }
   const target = 'orca_session_id:' + id
-  const transcript = await history(item, run)
-  if (waitingCodexQuestion(item, transcript.entries) ||
-      transcript.entries.some(entry => (entry.kind === 'question' || entry.kind === 'approval') && entry.pending)) {
-    throw conflict('선택형 질문이나 권한 요청은 세션을 열어 직접 처리해 주세요.')
-  }
   let current
   try {
     const { result } = JSON.parse(await run('agent', 'show', target))
@@ -145,12 +135,51 @@ export async function replyChat(item: BoardItem, text: string, run = cli): Promi
       current.state !== (item.kind === 'done' || item.decisionQuestion ? 'done' : 'waiting')) {
     throw conflict('채팅 상태가 변경되었습니다. 보드를 새로 고쳐 주세요.')
   }
+}
+
+// Compare the conversation immediately before a reply, without storing private
+// transcript text. Native question pending flags change when a choice is made.
+export async function transcriptAnchor(entries: Entry[]): Promise<string | undefined> {
+  const messages = entries.filter(entry => entry.kind === 'message' || entry.kind === 'question').slice(-3)
+  if (!messages.length || messages.some(entry => entry.shortened || !entry.text)) return
+  const input = JSON.stringify(messages.map(entry => [entry.kind, entry.role, entry.text]))
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(input))
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+}
+
+export async function selectionAnchor(item: BoardItem, run = cli) {
+  const { entries } = await history(item, run)
+  return transcriptAnchor(entries)
+}
+
+// Only the worker's original card supplies the target. Never use a title or model output.
+export async function replyChat(item: BoardItem, text: string, run = cli, maxLength = 2000): Promise<{ accepted: boolean; requestId?: string; anchor?: string }> {
+  const id = item.orcaSessionId
+  if (!id || item.terminalId) throw conflict('일반 채팅에서만 답장할 수 있습니다.')
+  if (typeof text !== 'string' || !text.trim() || text.length > maxLength || text.includes('\0') || text.trimStart().startsWith('--')) {
+    throw Object.assign(new Error(`답장은 1~${maxLength}자로 작성하고 --로 시작하지 마세요.`), { code: 'invalid_params' })
+  }
+  const target = 'orca_session_id:' + id
+  const transcript = await history(item, run)
+  if (waitingCodexQuestion(item, transcript.entries) ||
+      transcript.entries.some(entry => (entry.kind === 'question' || entry.kind === 'approval') && entry.pending)) {
+    throw conflict('선택형 질문이나 권한 요청은 세션을 열어 직접 처리해 주세요.')
+  }
+  const anchor = await transcriptAnchor(transcript.entries)
+  await verifyChatState(item, run)
   try {
     const { result } = JSON.parse(await run('agent', 'send', target, '--text', text.trim()))
     if (result?.status === 'refused') return { accepted: false }
     if (result?.status === 'accepted' && result.receipt?.orcaSessionId === id && result.receipt.kind === 'chat') {
-      return { accepted: true }
+      const requestId = result.receipt.requestId
+      return {
+        accepted: true,
+        ...(typeof requestId === 'string' && requestId ? { requestId } : {}),
+        ...(anchor ? { anchor } : {})
+      }
     }
   } catch { /* Admission may have happened. Never retry a send automatically. */ }
-  throw conflict('전송 결과가 불확실합니다. 다시 보내기 전에 세션에서 확인해 주세요.')
+  throw Object.assign(conflict('전송 결과가 불확실합니다. 다시 보내기 전에 세션에서 확인해 주세요.'), {
+    deliveryUnknown: true
+  })
 }

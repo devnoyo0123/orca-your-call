@@ -3,7 +3,7 @@ import {
   atom, Badge, Box, Button, Callout, CodeView, Collapsible, EmptyState, Heading, IconButton, plugin, read,
   Input, RelativeTime, Row, Select, set, Skeleton, Spinner, Stack, Switch, Text, Textarea, type PanelContext
 } from 'orca'
-import type { Board, BoardItem, Settings, ModelCatalog } from './protocol'
+import type { Board, BoardItem, DecisionActivity, Settings, ModelCatalog } from './protocol'
 
 const board = atom<Board | null>(null)
 const failure = atom<string | null>(null)
@@ -12,6 +12,11 @@ const receipt = atom<string | null>(null)
 const opened = atom<string | null>(null)
 /** Recent output of the open item; null while it loads. */
 const output = atom<string | null>(null)
+const activityOpen = atom(false)
+const showAllActivity = atom(false)
+const activityPreviewCount = 10
+const expandedActivity = atom<string | null>(null)
+const activityOpenFailure = atom<{ id: string; missing: boolean } | null>(null)
 
 const settings = atom<Settings | null>(null)
 const saving = atom(false)
@@ -41,25 +46,40 @@ async function openSettings(value: Settings) {
   set(settings, updated)
 }
 
-type Draft = { text: string; stage: 'edit' | 'review' | 'sending' | 'sent'; error?: string }
+type Draft = { text: string; stage: 'edit' | 'review' | 'sending' | 'sent'; ask?: boolean; error?: string }
 const drafts = atom<Record<string, Draft>>({})
 type Choice = { key: string; question: string; options: string[]; index: number }
 const review = atom<Choice | null>(null)
+const choiceWarnings = atom<Choice[]>([])
 const choosing = atom<string | null>(null)
 const answered = atom<string[]>([])
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error))
 
+function questionMayBePending(next: Board, choice: Choice): boolean {
+  const item = next.items.find(item => item.key === choice.key)
+  if (!item) return next.incomplete
+  const prompt = item.prompt
+  return item.kind === 'needs' && item.selection?.question !== choice.question &&
+    prompt?.kind === 'question' && prompt.text === choice.question &&
+    JSON.stringify(prompt.options) === JSON.stringify(choice.options)
+}
+
 function show(next: Board): void {
   const live = new Set(next.items.map((item) => item.key))
-  set(drafts, Object.fromEntries(Object.entries(read(drafts)).filter(([key]) => live.has(key))))
+  const previous = read(board)
+  set(drafts, Object.fromEntries(Object.entries(read(drafts)).filter(([key]) => {
+    const before = previous?.items.find(item => item.key === key)
+    const after = next.items.find(item => item.key === key)
+    return after?.canReply && !after.prompt && !after.askPending &&
+      before?.orcaSessionId === after.orcaSessionId && before?.decisionQuestion === after.decisionQuestion &&
+      JSON.stringify(before?.direct) === JSON.stringify(after.direct) &&
+      JSON.stringify(before?.clarifications) === JSON.stringify(after.clarifications)
+  })))
   set(answered, read(answered).filter(key => live.has(key)))
   const pending = read(review)
-  if (pending) {
-    const prompt = next.items.find(item => item.key === pending.key)?.prompt
-    if (prompt?.kind !== 'question' || prompt.text !== pending.question ||
-        JSON.stringify(prompt.options) !== JSON.stringify(pending.options)) set(review, null)
-  }
+  if (pending && !questionMayBePending(next, pending)) set(review, null)
+  set(choiceWarnings, read(choiceWarnings).filter(choice => questionMayBePending(next, choice)))
   set(board, next)
   set(failure, null)
   const key = read(opened)
@@ -195,60 +215,78 @@ function Preferences({ value }: { value: Settings }) {
   )
 }
 
-function draft(key: string, value: Draft) {
-  set(drafts, { ...read(drafts), [key]: value })
+function draft(key: string, value?: Draft) {
+  const updated = { ...read(drafts) }
+  if (value) updated[key] = value
+  else delete updated[key]
+  set(drafts, updated)
 }
 
 async function send(item: BoardItem, value: Draft) {
   const key = item.key
   if (read(drafts)[key] !== value || value.stage !== 'review' || !value.text.trim()) return
   set(receipt, null)
-  draft(key, { ...value, stage: 'sending' })
+  const sending: Draft = { ...value, stage: 'sending' }
+  draft(key, sending)
   try {
-    const result = await plugin.request('board.reply', { key, text: value.text })
+    const result = await plugin.request(value.ask ? 'board.ask' : 'board.reply', { key, text: value.text })
     if (!result.accepted) throw new Error('전송 여부를 세션에서 확인해 주세요.')
-    draft(key, { text: '', stage: 'sent' })
+    if (read(drafts)[key] === sending) draft(key, { text: '', stage: 'sent' })
     set(receipt, item.chatTitle || item.title)
   } catch (error) {
-    draft(key, { ...value, stage: 'edit', error: message(error) })
+    if (read(drafts)[key] === sending) draft(key, { ...value, stage: 'edit', error: message(error) })
   }
 }
 
 function Reply({ item }: { item: BoardItem }) {
   const value = read(drafts)[item.key]
   if (value?.stage === 'sent') return null
-  const edit = (text: string) => draft(item.key, { text, stage: 'edit' })
+  const ask = value?.ask
+  const edit = (text: string) => draft(item.key, { text, stage: 'edit', ask })
   if (value && value.stage !== 'edit') {
     const busy = value.stage === 'sending'
     return (
-      <Callout tone="accent" title="보낼 내용 확인">
+      <Callout tone="accent" title={ask ? '되물을 내용 확인' : '보낼 내용 확인'}>
         <Text size="sm">{[item.project, item.workspace, item.chatTitle || item.title, item.orcaSessionId?.slice(0, 8)].filter(Boolean).join(' · ')}</Text>
+        {ask && <Text size="sm">원래 질문에 대한 결정을 보류하고 설명을 요청합니다.</Text>}
+        {!ask && !!item.clarifications?.length && <Text size="sm">원래 질문을 함께 보내 최종 결정을 전달합니다.</Text>}
         <CodeView code={value.text} label="보낼 메시지" wrap maxHeight="md" />
         <Row>
-          <Button size="sm" disabled={busy} onPress={() => send(item, value)}>{busy ? '보내는 중' : '이 채팅에 전송'}</Button>
+          <Button size="sm" disabled={busy} onPress={() => send(item, value)}>{busy ? '보내는 중' : ask ? '이 채팅에 되묻기' : '이 채팅에 전송'}</Button>
           <Button size="sm" variant="ghost" disabled={busy} onPress={() => edit(value.text)}>수정</Button>
         </Row>
       </Callout>
     )
   }
-  const label = item.kind === 'needs' ? '답장' : '추가 요청'
+  const label = ask ? '되물을 내용' : item.kind === 'needs' ? '답장' : '추가 요청'
+  const options = item.direct?.options ?? item.report?.options ?? []
+  const limit = ask ? 1000 : 2000
   return (
     <Stack gap="xs">
-      {item.report && item.report.options.length > 0 && (
+      {!ask && options.length > 0 && (
         <Stack gap="xs">
           <Text size="xs" muted>선택하면 초안에 입력됩니다.</Text>
-          {item.report.options.map((option, i) => (
+          {options.map((option, i) => (
             <Button key={i} variant="outline" size="sm" onPress={() => edit(option)}>{option}</Button>
           ))}
         </Stack>
       )}
-      {!value ? <Button variant="outline" size="sm" icon="edit" onPress={() => edit('')}>{label}</Button> : (
+      {!value ? (
+        <Row wrap>
+          <Button variant="outline" size="sm" icon="edit" onPress={() => edit('')}>{label}</Button>
+          {item.decisionQuestion && <Button variant="outline" size="sm"
+            onPress={() => draft(item.key, { text: '', stage: 'edit', ask: true })}>되묻기</Button>}
+        </Row>
+      ) : (
         <Stack gap="xs">
-          <Textarea label={label} rows={3} value={value.text} maxLength={2000} onChange={edit} />
-          <Text size="xs" muted>일반 메시지는 대기열에 들어갈 수 있습니다. 권한 승인은 세션에서 처리하세요.</Text>
+          <Textarea label={label} rows={3} value={value.text} maxLength={limit} onChange={edit} />
+          <Text size="xs" muted>{ask ? '설명을 받은 뒤 같은 카드에서 결정할 수 있습니다.' : '일반 메시지는 대기열에 들어갈 수 있습니다. 권한 승인은 세션에서 처리하세요.'}</Text>
           {value.error && <Text size="sm" tone="danger">{value.error}</Text>}
-          <Button size="sm" disabled={!value.text.trim() || value.text.length > 2000}
-            onPress={() => draft(item.key, { text: value.text, stage: 'review' })}>전송 전 확인</Button>
+          <Row>
+            <Button size="sm" disabled={!value.text.trim() || value.text.length > limit}
+              onPress={() => draft(item.key, { text: value.text, stage: 'review', ask })}>전송 전 확인</Button>
+            <Button size="sm" variant="ghost" onPress={() => draft(item.key)}>취소</Button>
+          </Row>
         </Stack>
       )}
     </Stack>
@@ -276,12 +314,14 @@ async function choose(value: Choice) {
   if (read(choosing) || read(review) !== value || read(answered).includes(value.key)) return
   set(choosing, value.key)
   set(notice, null)
+  set(choiceWarnings, read(choiceWarnings).filter(choice => choice.key !== value.key))
   try {
     const result = await plugin.request('board.choose', value)
     if (!result.accepted) throw new Error()
-    set(answered, [...read(answered), value.key])
+    if (read(review) === value) set(answered, [...read(answered), value.key])
   } catch {
-    set(notice, '선택 결과를 확인할 수 없습니다. 다시 누르기 전에 세션에서 확인해 주세요.')
+    // The question may have already gone away while the worker checked the receipt.
+    if (read(review) === value) set(choiceWarnings, [...read(choiceWarnings), value])
   } finally {
     set(review, null)
     set(choosing, null)
@@ -357,6 +397,21 @@ function Analysis({ item }: { item: BoardItem }) {
   )
 }
 
+function Clarifications({ exchanges }: { exchanges: NonNullable<BoardItem['clarifications']> }) {
+  return (
+    <Stack gap="xs">
+      {exchanges.map((exchange, index) => (
+        <Box key={index} border radius="sm" padding="sm" gap="xs">
+          <Text size="xs" muted>내 질문</Text>
+          <Text size="sm">{exchange.question}</Text>
+          {exchange.answer && <Text size="xs" muted>에이전트 답변</Text>}
+          {exchange.answer && <Text size="sm">{exchange.answer}</Text>}
+        </Box>
+      ))}
+    </Stack>
+  )
+}
+
 function Item({ item }: { item: BoardItem }) {
   const isOpen = read(opened) === item.key
   const text = read(output)
@@ -364,7 +419,7 @@ function Item({ item }: { item: BoardItem }) {
   return (
     <Box border={item.kind === 'needs' ? 'warning' : true} radius="md" padding="sm" gap="xs">
       <Row justify="between" align="center">
-        <Badge tone={item.kind === 'needs' ? 'warning' : 'success'}>{item.kind === 'needs' ? '답 필요' : '완료'}</Badge>
+        <Badge tone={item.askPending ? 'neutral' : item.kind === 'needs' ? 'warning' : 'success'}>{item.askPending ? '설명 대기 중' : item.kind === 'needs' ? '답 필요' : '완료'}</Badge>
         <Text size="xs" muted><RelativeTime at={item.since} /></Text>
       </Row>
       <Collapsible title={item.title} description={[...place, item.agent].filter(Boolean).join(' · ')} open={isOpen}
@@ -379,14 +434,29 @@ function Item({ item }: { item: BoardItem }) {
           <Text weight="semibold">{item.selection.answer}</Text>
         </Callout>
       )}
-      {!item.prompt && item.waitingPreview && !item.report && <Text size="sm">{item.waitingPreview}</Text>}
+      {!item.prompt && !item.decisionQuestion && item.waitingPreview && !item.report && <Text size="sm">{item.waitingPreview}</Text>}
       {item.decisionQuestion && <Text weight="semibold">{item.decisionQuestion}</Text>}
+      {item.direct?.recommendation && <Callout title="에이전트 추천" tone="accent">
+        <Text size="sm">{item.direct.recommendation}</Text>
+      </Callout>}
+      {item.direct?.reason && <Text size="sm">{item.direct.reason}</Text>}
+      {!!item.clarifications?.length && <Clarifications exchanges={item.clarifications} />}
+      {read(choiceWarnings).some(choice => choice.key === item.key) && (
+        <Callout tone="warning" icon="warning" title="답변 접수 여부 미확인">
+          <Row align="center" justify="between">
+            <Text size="sm">보드에서 접수 여부를 확인하지 못했어요. 다시 제출하기 전에 세션에서 답변을 확인해 주세요.</Text>
+            <IconButton label="답변 경고 닫기" icon="close" variant="ghost" size="sm"
+              onPress={() => set(choiceWarnings, read(choiceWarnings).filter(choice => choice.key !== item.key))} />
+          </Row>
+        </Callout>
+      )}
       {item.prompt && <Prompt item={item} />}
-      <Analysis item={item} />
-      {!item.prompt && item.canReply && <Reply item={item} />}
+      {!item.direct && !item.askPending && !item.clarifications?.length && <Analysis item={item} />}
+      {!item.prompt && !item.askPending && item.canReply && <Reply item={item} />}
       <Row gap="xs" wrap>
         <Button size="sm" variant="outline" icon="open-external" onPress={() => openSession(item)}>세션 열기</Button>
-        {item.decisionQuestion && <Button size="sm" variant="ghost" onPress={() => act('board.dismiss', item)}>답하지 않고 숨기기</Button>}
+        {item.decisionQuestion && !item.askPending && read(drafts)[item.key]?.stage !== 'sending' &&
+          <Button size="sm" variant="ghost" onPress={() => act('board.dismiss', item)}>답하지 않고 숨기기</Button>}
         {item.kind === 'done' && <Button size="sm" variant="ghost" icon="check" onPress={() => act('board.dismiss', item)}>확인함</Button>}
       </Row>
     </Box>
@@ -395,6 +465,124 @@ function Item({ item }: { item: BoardItem }) {
 
 function modelLabel(model: Settings['needs']) {
   return (model.name || model.provider) + (model.effort ? ' (' + model.effort + ')' : '')
+}
+
+const activityStatus: Record<DecisionActivity['status'], string> = {
+  accepted: '메시지 접수됨',
+  verified: '선택한 답 확인됨',
+  unconfirmed: '접수 여부 미확인',
+  notSent: '전송되지 않음',
+  dismissed: '답하지 않고 숨김',
+  acknowledged: '완료 카드 확인함'
+}
+const activityContextLabels: Record<NonNullable<DecisionActivity['context']>['kind'], string> = {
+  summary: '저장된 AI 완료 요약',
+  chat: '저장된 마지막 채팅 응답',
+  terminal: '저장된 터미널 출력'
+}
+const followUpLabels: Record<NonNullable<DecisionActivity['followUp']>['state'], string> = {
+  pending: '에이전트 응답 대기 중',
+  working: '에이전트 작업 중',
+  waiting: '에이전트가 추가 입력을 기다립니다',
+  reported: '에이전트 답변',
+  failed: '에이전트 응답 오류',
+  unknown: '후속 응답 미확인'
+}
+const activityTime = new Intl.DateTimeFormat('ko-KR', { dateStyle: 'medium', timeStyle: 'short' })
+
+function activityPreview(text: string): string {
+  const compact = Array.from(text.trim().replace(/\s+/g, ' '))
+  return compact.length > 100 ? compact.slice(0, 100).join('') + '…' : compact.join('')
+}
+
+function ActivityEntry({ entry }: { entry: DecisionActivity }) {
+  const expanded = read(expandedActivity) === entry.id
+  const openFailure = read(activityOpenFailure)
+  const acknowledged = entry.status === 'acknowledged'
+  const place = [entry.project, entry.workspace].filter((name, index, names) => name && names.indexOf(name) === index)
+  const metadata = [activityTime.format(entry.at), ...place].join(' · ')
+  const title = entry.question ? activityPreview(entry.question) : entry.title
+  const answer = entry.answer && activityPreview(entry.answer)
+  const status = activityStatus[entry.status]
+  const context = entry.context
+  const followUp = entry.followUp
+  const description = acknowledged
+    ? [context && activityPreview(context.text), status, metadata].filter(Boolean).join(' · ')
+    : answer && !followUp ? `${answer} · ${status}` : status
+
+  const details = (
+    <Collapsible title={title} description={description} open={expanded}
+      onChange={(open) => set(expandedActivity, open ? entry.id : null)}>
+      {expanded && (
+        <Stack gap="xs">
+          {acknowledged ? (
+            <Stack gap="xs">
+              {context ? <CodeView label={activityContextLabels[context.kind]} code={context.text} wrap maxHeight="md" />
+                : <Text size="sm" muted>이 확인 기록에는 저장된 완료 내용이 없습니다.</Text>}
+              {context && <Text size="xs" muted>{`${status} · ${metadata}`}</Text>}
+            </Stack>
+          ) : (
+            <Stack gap="xs">
+              <Text size="xs" muted>{[entry.title, metadata].join(' · ')}</Text>
+              {entry.question && <CodeView label="원래 질문" code={entry.question} wrap maxHeight="sm" />}
+              {!!entry.clarifications?.length && <Clarifications exchanges={entry.clarifications} />}
+              {entry.answer && <CodeView label={entry.kind === 'selection' ? '선택한 답' : '기록된 답변'}
+                code={entry.answer} wrap maxHeight="sm" />}
+              {followUp && <Text size="xs" muted>{`${followUpLabels[followUp.state]} · ${activityTime.format(followUp.at)}`}</Text>}
+              {followUp?.text && <CodeView label="저장된 후속 응답" code={followUp.text} wrap maxHeight="md" />}
+            </Stack>
+          )}
+          {entry.canOpen && (
+            <Button variant="ghost" icon="open-external" size="sm" onPress={async () => {
+              const result = await plugin.request('board.openActivity', { id: entry.id }).catch(() => undefined)
+              set(activityOpenFailure, result?.opened ? null : { id: entry.id, missing: result?.reason === 'missing' })
+            }}>원래 세션 열기</Button>
+          )}
+          {openFailure?.id === entry.id &&
+            <Text size="xs" tone="warning">{openFailure.missing
+              ? '닫힌 세션의 대화 기록을 찾지 못했습니다.' : '원래 세션을 열지 못했습니다.'}</Text>}
+        </Stack>
+      )}
+    </Collapsible>
+  )
+  if (!followUp || expanded) return details
+  return (
+    <Stack gap="xs">
+      {details}
+      {answer && <Text size="sm">{'내 답변 · ' + answer}</Text>}
+      <Text size="sm" tone={followUp.state === 'failed' ? 'danger' : 'neutral'}>
+        {[followUpLabels[followUp.state], followUp.text && activityPreview(followUp.text)].filter(Boolean).join(' · ')}
+      </Text>
+    </Stack>
+  )
+}
+
+function ActivityHistory({ entries, unavailable }: { entries: DecisionActivity[]; unavailable?: boolean }) {
+  const open = read(activityOpen)
+  const showAll = read(showAllActivity)
+  const visible = showAll ? entries : entries.slice(0, activityPreviewCount)
+  return (
+    <Stack gap="xs">
+      {unavailable && <Text size="xs" tone="warning">결정 기록을 모두 불러오거나 저장하지 못했습니다.</Text>}
+      <Collapsible title="최근 결정 기록" description={`${entries.length}건`}
+        open={open} onChange={(next) => {
+          set(activityOpen, next)
+          if (!next) set(showAllActivity, false)
+        }}>
+        {open && (
+          <Stack gap="xs">
+            {entries.length === 0 && !unavailable && <Text size="sm" muted>아직 기록된 결정이 없습니다.</Text>}
+            {visible.map(entry => <ActivityEntry key={entry.id} entry={entry} />)}
+            {entries.length > activityPreviewCount && (
+              <Button variant="ghost" size="sm" onPress={() => set(showAllActivity, !showAll)}>
+                {showAll ? '접기' : '더 보기'}
+              </Button>
+            )}
+          </Stack>
+        )}
+      </Collapsible>
+    </Stack>
+  )
 }
 
 export default function Panel() {
@@ -408,7 +596,7 @@ export default function Panel() {
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
-        <Heading>{`내 결정 ${needs.length}`}</Heading>
+        <Heading>{`내 결정 ${needs.filter(item => !item.askPending).length}`}</Heading>
         <Row gap="xs">
           {current?.settings && <IconButton icon="settings" label="AI 설정" variant="ghost" size="sm"
             disabled={read(saving)} onPress={() => editing ? set(settings, null) : openSettings(current.settings!)} />}
@@ -423,7 +611,14 @@ export default function Panel() {
         </Row>
       )}
       {error && <Callout tone="danger" icon="error" title="보드를 읽지 못했습니다"><Text size="sm">{error}</Text></Callout>}
-      {note && <Callout tone="warning" icon="warning"><Text size="sm">{note}</Text></Callout>}
+      {note && (
+        <Callout tone="warning" icon="warning">
+          <Row align="center" justify="between">
+            <Text size="sm">{note}</Text>
+            <IconButton label="경고 닫기" icon="close" variant="ghost" size="sm" onPress={() => set(notice, null)} />
+          </Row>
+        </Callout>
+      )}
       {read(receipt) && (
         <Row align="center" justify="between">
           <Text size="sm" tone="success">{`메시지 접수됨 · ${read(receipt)}`}</Text>
@@ -433,6 +628,7 @@ export default function Panel() {
       {!current && !error && <Skeleton lines={4} label="보드 읽는 중" />}
       {current && needs.length === 0 && <EmptyState icon="check" title="기다리는 세션이 없습니다" />}
       {needs.map((item) => <Item key={item.key} item={item} />)}
+      {current && <ActivityHistory entries={current.activity ?? []} unavailable={current.activityUnavailable} />}
       {done.length > 0 && <Heading level={3}>{`완료 ${done.length}`}</Heading>}
       {done.map((item) => <Item key={item.key} item={item} />)}
       {current && <Text size="xs" muted>{`작업 중 ${current.working}`}</Text>}
