@@ -153,7 +153,7 @@ test('updates a single decision with an agent follow-up while retaining its rece
 test('shows completion acknowledgments in the same decision history with their original session link', async () => {
   const acknowledged: DecisionActivity = {
     id: 'checked', at: Date.UTC(2026, 11, 23, 1, 0), kind: 'dismissed', status: 'acknowledged', title: '보드 기능 제안',
-    project: 'cowave', workspace: 'main', canOpen: true
+    project: 'demo', workspace: 'main', canOpen: true
   }
   const opened: string[] = []
   const host = mockHost({ requests: {
@@ -164,7 +164,7 @@ test('shows completion acknowledgments in the same decision history with their o
   await view.toggle({ label: '최근 결정 기록' })
   assert.equal(view.find({ text: '아직 기록된 결정이 없습니다.' }), null)
   assert.equal(view.find({ label: '완료 카드 확인 기록' }), null)
-  assert.match(JSON.stringify(view.tree()), /최근 결정 기록.*2건.*보드 기능 제안.*완료 카드 확인함.*cowave · main/)
+  assert.match(JSON.stringify(view.tree()), /최근 결정 기록.*2건.*보드 기능 제안.*완료 카드 확인함.*demo · main/)
   assert.ok(view.find({ label: 'AI 보드 연습 0.2' }))
   await view.toggle({ label: '보드 기능 제안' })
   assert.ok(view.find({ text: '이 확인 기록에는 저장된 완료 내용이 없습니다.' }))
@@ -182,7 +182,7 @@ test('previews saved completion content and reveals the original captured text w
     { id: 'terminal', title: '테스트 실행', label: '저장된 터미널 출력', text: 'Tests finished.\n50 passed.' }
   ] as const
   const activity: DecisionActivity[] = entries.map(({ id, title, text }, index) => ({
-    id, title, at: 1000 - index, project: 'cowave', workspace: 'main', canOpen: true,
+    id, title, at: 1000 - index, project: 'demo', workspace: 'main', canOpen: true,
     kind: 'dismissed', status: 'acknowledged', context: { kind: id, text }
   }))
   const host = mockHost({ requests: { 'board.get': () => ({ ...current, items: [], activity }) } })
