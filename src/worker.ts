@@ -6,6 +6,7 @@ import type { Board, BoardItem, DecisionActivity, DirectDecision, Settings, Mode
 import { readDirect, readClarification } from './direct'
 import { clarificationText, threadStore, validExchanges, type Thread } from './threads'
 import { readResult, validTracking, type Tracking } from './results'
+import { automatic } from './protocol'
 import { validEffort } from './effort'
 import { findResumable } from './resume'
 import { analyze, redact } from './analysis'
@@ -24,7 +25,8 @@ function validSettings(value: unknown): value is Settings {
     (model?.provider === 'claude' || model?.provider === 'codex') &&
     validEffort(model.provider, model.effort) &&
     typeof model.name === 'string' && /^(?:[a-zA-Z0-9][a-zA-Z0-9._:/+-]{0,99})?$/.test(model.name)
-  return typeof settings?.auto === 'boolean' && validModel(settings.needs) && validModel(settings.done)
+  return typeof settings?.auto === 'boolean' && ['boolean', 'undefined'].includes(typeof settings.autoDone) &&
+    validModel(settings.needs) && validModel(settings.done)
 }
 
 const defaultsServices = { readResult, readDirect, readClarification, analyze, readChat, replyChat, listChats, pendingPrompt, selectionAnchor, verifySelection, selectionApplies, readChoices, clickChoice, focusChat, findResumable }
@@ -51,8 +53,25 @@ const DEBOUNCE_MS = 400
 const PARALLEL = 4
 const READ_LINES = 80
 const SHOWN_LINES = 20
+/** How long a finished chat stays on the board once its workspace is inactive. */
+const INACTIVE_DONE_MS = 24 * 60 * 60 * 1000
+/** Opening a chat or restarting Orca moves its timestamp by some milliseconds without a new turn. */
+const SAME_TURN_MS = 1000
+const DISMISSED_LIMIT = 300
 
 let timer: ReturnType<typeof setTimeout> | undefined
+
+// A card key is "<session>@<state>@<time>". The session is Orca's session ID for
+// chats, never the title; state and time only tell one turn of it from the next.
+const sessionOf = (key: string) => key.replace(/@[^@]*@[^@]*$/, '')
+
+/** Keeps the key a finished turn already has when only its timestamp shifted. New questions can follow fast, so those never match. */
+function turnKey(session: string, state: string, at: number, known: Map<string, string[]>): string {
+  const turn = `${session}@${state}@`
+  const same = state === 'done' && known.get(session)?.find((key) =>
+    key.startsWith(turn) && Math.abs(Number(key.slice(turn.length)) - at) <= SAME_TURN_MS)
+  return same || turn + at
+}
 
 async function dismissedKeys(orca: OrcaWorkerApi): Promise<string[]> {
   const value = await orca.storage.get(DISMISSED)
@@ -124,30 +143,39 @@ export function decisionQuestion(message?: string | null): string | undefined {
 }
 
 async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], paths: Map<string, Workspace>,
-  completions: Map<string, CompletionContext>, threads: ReturnType<typeof threadStore>): Promise<{ board: Board; inventory: Inventory }> {
+  completions: Map<string, CompletionContext>, threads: ReturnType<typeof threadStore>,
+  known: Map<string, string[]>): Promise<{ board: Board; inventory: Inventory; turns: Map<string, string> }> {
   const list = await orca.host.call('workspace.list', { includeStatus: true })
   let incomplete = list.truncated || list.statusTruncated === true
-  // Native chats can remain open after a workspace's last terminal closes.
-  const pending = list.workspaces.filter((entry) =>
-    entry.status?.terminalCount !== 0 || entry.status.state !== 'inactive'
-  )
+  const pending = [...list.workspaces]
   const items: BoardItem[] = []
+  /** The current turn of every session seen, listed on the board or not. */
+  const turns = new Map<string, string>()
   let working = 0
   let chats: ReturnType<typeof listChats> | undefined
+  // Without the chat list, cards may be missing: keep their dismissals.
+  const inventory = () => chats ??= listChats().catch(() => {
+    incomplete = true
+    return []
+  })
 
   async function drain(): Promise<void> {
     for (let entry = pending.shift(); entry; entry = pending.shift()) {
       try {
-        const { agents } = await orca.host.call('agents.list', { workspaceId: entry.id })
+        const local = !entry.hostId || entry.hostId === 'local'
+        // A workspace with only chats turns inactive as soon as they finish, so
+        // its status cannot tell whether an answer waits there. The chat list can.
+        const inactive = entry.status?.terminalCount === 0 && entry.status.state === 'inactive'
+        if (inactive && !local) continue
+        const { agents } = inactive ? { agents: [] } : await orca.host.call('agents.list', { workspaceId: entry.id })
         // Native chats in agents.list have no title, and their provider session IDs
         // differ from Orca's IDs. Use one complete CLI inventory per refresh instead
         // of guessing matches by title or timestamps.
         const worktreeId = entry.id.startsWith('folder:') ? entry.id : `${entry.projectId}::${entry.path}`
-        const local = !entry.hostId || entry.hostId === 'local'
         if (local) paths.set(entry.id, { path: entry.path, worktreeId })
         const needsInventory = local && agents.some((agent) => !agent.terminalId && !agent.title)
-        const rows = needsInventory
-          ? (await (chats ??= listChats().catch(() => []))).filter((row) =>
+        const rows = needsInventory || inactive
+          ? (await inventory()).filter((row) =>
               (!row.hostId || row.hostId === 'local') && row.worktreeId === worktreeId)
           : []
         // A missing CLI inventory must not reset dismissals or trigger bulk AI
@@ -163,13 +191,17 @@ async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], pa
             ]
           : agents
         for (const agent of sessions) {
+          const identity = agent.orcaSessionId ?? agent.terminalId ?? agent.sessionId ?? `${entry.id}/${agent.title ?? ''}`
+          const key = turnKey(identity, agent.state, agent.stateStartedAt, known)
+          turns.set(identity, key)
           if (agent.state === 'working') {
             working += 1
             if (!threads.find({ workspaceId: entry.id, orcaSessionId: agent.orcaSessionId })) continue
           }
-          const identity = agent.orcaSessionId ?? agent.terminalId ?? agent.sessionId ?? `${entry.id}/${agent.title ?? ''}`
           const question = agent.state === 'done' && agent.orcaSessionId ? decisionQuestion(agent.lastAssistantMessage) : undefined
-          const key = `${identity}@${agent.state}@${agent.stateStartedAt}`
+          if (inactive && agent.state === 'done' && Date.now() - agent.stateStartedAt > INACTIVE_DONE_MS &&
+              !question && !agent.lastAssistantMessage?.trimStart().startsWith('[orca-decision]') &&
+              !threads.find({ workspaceId: entry.id, orcaSessionId: agent.orcaSessionId })) continue
           if (agent.state === 'done' && agent.orcaSessionId && agent.lastAssistantMessage) {
             const context = completionExcerpt('chat', agent.lastAssistantMessage)
             if (context) completions.set(key, context)
@@ -202,7 +234,7 @@ async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], pa
   }
   await Promise.all(Array.from({ length: PARALLEL }, drain))
 
-  return { board: { items, working, incomplete }, inventory: chats ? await chats : [] }
+  return { board: { items, working, incomplete }, inventory: chats ? await chats : [], turns }
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
@@ -228,7 +260,11 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
   let resultTimer: ReturnType<typeof setTimeout> | undefined
   const settingsReady = orca.storage.get('settings').then((value) => {
     if (validSettings(value)) settings = value
-  }).catch(() => orca.log('AI 설정을 읽지 못해 자동 분석을 껐습니다.'))
+  }).catch(() => {
+    // The saved choice may be off, so never send anything on a guess.
+    settings = { ...defaults, autoDone: false }
+    orca.log('AI 설정을 읽지 못해 자동 분석을 껐습니다.')
+  })
   const activityReady = loadActivity()
   const ready = Promise.all([settingsReady, activityReady, threads.ready])
   let activityWrites = activityReady
@@ -619,11 +655,17 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     let inventory: Inventory
     let nextPaths: Map<string, Workspace>
     let nextCompletions: Map<string, CompletionContext>
+    let turns: Map<string, string>
     do {
       stale = false
       nextPaths = new Map()
       nextCompletions = new Map()
-      const collected = await collect(orca, services.listChats, nextPaths, nextCompletions, threads)
+      const known = new Map<string, string[]>()
+      for (const key of [...await dismissedKeys(orca), ...(all?.items ?? []).map(item => item.key)]) {
+        known.set(sessionOf(key), [...known.get(sessionOf(key)) ?? [], key])
+      }
+      const collected = await collect(orca, services.listChats, nextPaths, nextCompletions, threads, known)
+      turns = collected.turns
       board = collected.board
       inventory = collected.inventory
       // A fast completion can race the UI confirmation. Do not summarize until
@@ -643,8 +685,9 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     for (const key of directChecks.keys()) if (!live.has(key)) directChecks.delete(key)
     await withDismissals(async () => {
       const hidden = await dismissedKeys(orca)
-      // Forget dismissals only after an inventory that can account for every card.
-      const kept = board.incomplete ? hidden : hidden.filter(key => live.has(key))
+      // Forget a dismissal once its session takes another turn. A session that is
+      // not listed now, such as a closed tab, may come back with the same turn.
+      const kept = hidden.filter(key => (turns.get(sessionOf(key)) ?? key) === key).slice(-DISMISSED_LIMIT)
       if (kept.length !== hidden.length) await orca.storage.set(DISMISSED, kept)
       hiddenCards = new Set(kept)
     })
@@ -656,10 +699,10 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     if (!board.incomplete) {
       for (const key of replies) if (!live.has(key)) replies.delete(key)
       // Treat the initial snapshot as a baseline, never an automatic backlog.
-      if (settings.auto && previous && !previous.incomplete) {
+      if (previous && !previous.incomplete) {
         const seen = new Set(previous.items.map((item) => item.key))
         for (const item of board.items) {
-          if (item.direct || item.clarifications) continue
+          if (!automatic(settings, item.kind) || item.direct || item.clarifications) continue
           if (!seen.has(item.key) && !hiddenCards.has(item.key) && (item.orcaSessionId || item.terminalId)) enqueue(item)
         }
       }
@@ -715,7 +758,7 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
       const before = settings[item.kind]
       const after = input[item.kind]
       if (before.provider !== after.provider || before.name !== after.name || before.effort !== after.effort ||
-        (!input.auto && settings.auto && analyses.get(item.key)?.analyzing)) analyses.delete(item.key)
+        (!automatic(input, item.kind) && automatic(settings, item.kind) && analyses.get(item.key)?.analyzing)) analyses.delete(item.key)
     }
     settings = input
     return all ? publish(all) : refresh()
@@ -881,10 +924,16 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     }
   })
 
-  async function focusSession(workspaceId: string, title: string) {
+  async function focusSession(workspaceId: string, title: string, answer?: string) {
     return { opened: await services.focusChat(title, async () =>
-      (await orca.host.call('workspace.readContext', {}))?.workspaceId === workspaceId
+      (await orca.host.call('workspace.readContext', {}))?.workspaceId === workspaceId, answer
     ) }
+  }
+
+  /** The last answer tells chats with the same title apart; undefined when the title is enough. */
+  function distinctAnswer(chat: Inventory[number], chats: Inventory): string | undefined {
+    return chats.some((other) => other !== chat && other.worktreeId === chat.worktreeId && other.title === chat.title)
+      ? chat.lastAssistantMessage ?? '' : undefined
   }
 
   orca.panels.handle('board.open', async ({ key }) => {
@@ -896,17 +945,12 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
       if (orcaSessionId) {
         const chats = await services.listChats()
         const chat = chats.find((row) => row.orcaSessionId === orcaSessionId)
-        if (!chat || chat.title !== chatTitle ||
-          chats.some((other) => other !== chat && other.worktreeId === chat.worktreeId && other.title === chatTitle)) {
-          return { opened: false }
-        }
-      } else {
-        const { agents } = await orca.host.call('agents.list', { workspaceId })
-        const matches = agents.filter((agent) => agent.title === chatTitle)
-        if (matches.length !== 1 || matches[0]!.terminalId || matches[0]!.sessionId !== sessionId) {
-          return { opened: false }
-        }
+        if (!chat || chat.title !== chatTitle) return { opened: false }
+        return await focusSession(workspaceId, chatTitle, distinctAnswer(chat, chats))
       }
+      const { agents } = await orca.host.call('agents.list', { workspaceId })
+      const matches = agents.filter((agent) => agent.title === chatTitle)
+      if (matches.length !== 1 || matches[0]!.terminalId || matches[0]!.sessionId !== sessionId) return { opened: false }
       return await focusSession(workspaceId, chatTitle)
     } catch {
       // CLI errors can include the accessibility tree. Keep its contents out of logs.
@@ -933,15 +977,12 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
         step = 'focus'
         return { opened: (await orca.host.call('terminal.focus', { terminalId })).focused }
       }
-      if (matches.length !== 1 || !chat.title || chat.worktreeId !== target.worktreeId ||
-          chats.some(other => other !== chat && other.worktreeId === chat.worktreeId && other.title === chat.title)) {
-        return { opened: false }
-      }
+      if (matches.length !== 1 || !chat.title || chat.worktreeId !== target.worktreeId) return { opened: false }
       step = 'open'
       const { opened } = await orca.host.call('workspace.open', { workspaceId: target.workspaceId })
       if (!opened) return { opened: false }
       step = 'tab'
-      const focused = await focusSession(target.workspaceId, chat.title)
+      const focused = await focusSession(target.workspaceId, chat.title, distinctAnswer(chat, chats))
       if (!focused.opened) orca.log('원래 세션 열기 실패: tab')
       return focused
     } catch (error) {

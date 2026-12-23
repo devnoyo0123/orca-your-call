@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { findChatTab, modelCatalog } from './chat'
+import { findChatRow, findChatTab, modelCatalog } from './chat'
 
 const title = '채팅 보드 연습'
 const tab = (id: number, name: string) => `\t\t${id} sortable 주의 필요 ${name} ${name} 탭 닫기`
@@ -17,6 +17,18 @@ test('refuses ambiguous, empty or missing tab titles', () => {
   assert.equal(findChatTab(tab(71, title), ''), null)
   assert.equal(findChatTab('77 button ' + title, title), null)
   assert.equal(findChatTab(tab(71, 'prefix ' + title), title), null)
+})
+
+test('tells chats with one title apart by the last answer on their sidebar row', () => {
+  const row = (id: number, status: string, answer: string) =>
+    `\t\t${id} outline row ${status} ${title} - ${answer} claude-opus-5-6 3분, Text: ${title} - ${answer.slice(0, 5)}...`
+  const tree = [row(5, '완료', '첫째 답'), row(6, '완료 · 읽지 않음', '둘째 **답** 입니다'), row(7, '완료', '네 그렇습니다 맞는 말이고 이어서 보겠습니다')].join('\n')
+  assert.equal(findChatRow(tree, title, '첫째 답'), 5)
+  assert.equal(findChatRow(tree, title, '둘째\n**답** 입니다'), 6)
+  assert.equal(findChatRow(tree, title, '네'), null)
+  assert.equal(findChatRow(tree, title, ''), null)
+  assert.equal(findChatRow(tree + '\n' + row(8, '완료', '첫째 답'), title, '첫째 답'), null)
+  assert.equal(findChatRow('5 text ' + title + ' - 첫째 답 opus 3분, Text: ', title, '첫째 답'), null)
 })
 
 test('queries each model provider independently and validates IDs before displaying choices', async () => {

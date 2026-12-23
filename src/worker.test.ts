@@ -3,6 +3,11 @@ import * as main from './worker'
 import type { listChats } from './chat'
 import type { findResumable } from './resume'
 
+// Finished cards are summarized by default. Cases must never start a real AI CLI,
+// and plain ones must not read the chats of an Orca running on this machine.
+const setup: typeof main.setupBoard = (orca, services) => main.setupBoard(orca, { analyze: async () => fakeReport, ...services })
+const offline = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => setup(orca, { listChats: async () => [] }) }
+
 const workspace = (id: string, terminalCount = 1) => ({
   id, kind: 'folder', name: id, project: 'demo', projectId: 'p', path: `/tmp/${id}`, branch: null, hostId: 'local',
   status: { state: id === 'empty' ? 'inactive' : 'active', unread: false, terminalCount, lastActivityAt: null }
@@ -24,7 +29,7 @@ function hostWith(agents: unknown[], storage = {}) {
 
 test('keeps only sessions that wait on a person, longest wait first', async () => {
   const host = hostWith([agent('t1', 'working', 1), agent('t2', 'done', 5), agent('t3', 'waiting', 9), agent('t4', 'blocked', 2)])
-  const worker = await mountWorker(main, { host })
+  const worker = await mountWorker(offline, { host })
   const board = await worker.request('board.refresh')
   assert.deepEqual(board.items.map((item) => [item.terminalId, item.kind]), [['t4', 'needs'], ['t3', 'needs'], ['t2', 'done']])
   assert.equal(board.working, 1)
@@ -34,11 +39,119 @@ test('keeps only sessions that wait on a person, longest wait first', async () =
   await worker.deactivate()
 })
 
+const HOUR = 3600_000
+const quietChat = (orcaSessionId: string, age: number, extra = {}): Awaited<ReturnType<typeof listChats>>[number] => ({
+  kind: 'chat', worktreeId: 'p::/tmp/empty', orcaSessionId, title: orcaSessionId, agent: 'claude', state: 'done',
+  updatedAt: Date.now() - age * HOUR, ...extra
+})
+const quietServices = { readDirect: async () => undefined, pendingPrompt: async () => undefined }
+
+test('a chat stays on the board after its workspace, without terminals, turns inactive', async () => {
+  const host = hostWith([])
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, { ...quietServices, listChats: async () => [
+    quietChat('recent', 1), quietChat('old', 25), quietChat('old question', 30, { lastAssistantMessage: '배포할까요?' }),
+    quietChat('old card', 40, { lastAssistantMessage: '[orca-decision] {"question":"A?"}' }),
+    quietChat('old waiting', 50, { state: 'waiting' }), quietChat('elsewhere', 1, { worktreeId: 'p::/tmp/gone' })
+  ] }) }, { host })
+  const board = await worker.request('board.refresh')
+  assert.deepEqual(board.items.map((item) => [item.title, item.kind]),
+    [['old waiting', 'needs'], ['old question', 'needs'], ['recent', 'done'], ['old card', 'done']])
+  assert.equal(board.items[0]!.workspaceId, 'empty')
+  assert.equal(board.incomplete, false)
+  await worker.deactivate()
+})
+
+test('opens the right one of two chats with the same title', async () => {
+  const host = hostWith([])
+  host.respond('workspace.open', { opened: true })
+  const focused: unknown[][] = []
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, { ...quietServices,
+    listChats: async () => ['a', 'b'].map((id) => quietChat(id, 1, { title: '같은 제목', lastAssistantMessage: `${id}의 답` })),
+    focusChat: async (title, _stillActive, answer) => { focused.push([title, answer]); return true }
+  }) }, { host })
+  const card = (await worker.request('board.refresh')).items.find((item) => item.orcaSessionId === 'b')!
+  assert.deepEqual(await worker.request('board.open', { key: card.key }), { opened: true })
+  assert.deepEqual(focused, [['같은 제목', 'b의 답']])
+  await worker.deactivate()
+})
+
+test('a dismissed session stays hidden until it takes a new turn, even if Orca shifts its timestamp', async () => {
+  const host = hostWith([])
+  let chat = quietChat('s', 1)
+  const at = chat.updatedAt
+  let listed = true
+  const summaries: string[] = []
+  const services = { ...quietServices, listChats: async () => listed ? [chat] : [],
+    analyze: async () => { summaries.push('run'); return fakeReport }, readChat: async () => '답' }
+  const start = (from: typeof host) => mountWorker({ ...main, default: orca => setup(orca, services) }, { host: from })
+  const visible = async (worker: Awaited<ReturnType<typeof start>>) => {
+    const { items } = await worker.request('board.refresh')
+    await tick()
+    return items.length
+  }
+  let worker = await start(host)
+  assert.equal(await visible(worker), 1)
+  // Opening a chat or restarting Orca moves updatedAt by some milliseconds.
+  chat = { ...chat, updatedAt: at + 40 }
+  const [card] = (await worker.request('board.refresh')).items
+  assert.equal(card!.since, at + 40)
+  await tick()
+  assert.deepEqual(summaries, [])
+  await worker.request('board.dismiss', { key: card!.key })
+  chat = { ...chat, updatedAt: at - 32 }
+  assert.equal(await visible(worker), 0)
+  const stored = host.data().storage
+  await worker.deactivate()
+
+  const restarted = hostWith([], stored)
+  worker = await start(restarted)
+  chat = { ...chat, updatedAt: at + 75 }
+  assert.equal(await visible(worker), 0)
+  // Closing the tab and opening it again is not a new turn either.
+  listed = false
+  assert.equal(await visible(worker), 0)
+  listed = true
+  assert.equal(await visible(worker), 0)
+  chat = { ...chat, updatedAt: at + 60_000 }
+  assert.equal(await visible(worker), 1)
+  assert.deepEqual(summaries, ['run'])
+  assert.deepEqual(restarted.data().storage.dismissed, [])
+  await worker.deactivate()
+})
+
+test('a dismissal outlives the day a finished chat is listed for an inactive workspace', async () => {
+  const chat = quietChat('s', 30)
+  const host = hostWith([], { dismissed: [`s@done@${chat.updatedAt}`] })
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, { ...quietServices, listChats: async () => [chat] }) }, { host })
+  assert.equal((await worker.request('board.refresh')).items.length, 0)
+  host.respond('workspace.list', { workspaces: [{ ...workspace('empty', 1), status: { ...workspace('empty', 1).status, state: 'active' } }], truncated: false })
+  host.respond('agents.list', { agents: [{ terminalId: null, title: null, agent: 'claude', state: 'done', stateStartedAt: 5 }] })
+  assert.equal((await worker.request('board.refresh')).items.length, 0)
+  await worker.deactivate()
+})
+
+test('a failed chat list keeps dismissals of chats in inactive workspaces', async () => {
+  const host = hostWith([])
+  const chat = quietChat('recent', 1)
+  let fail = false
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, { ...quietServices, listChats: async () => {
+    if (fail) throw new Error('timeout')
+    return [chat]
+  } }) }, { host })
+  const [item] = (await worker.request('board.refresh')).items
+  await worker.request('board.dismiss', { key: item!.key })
+  fail = true
+  assert.equal((await worker.request('board.refresh')).incomplete, true)
+  fail = false
+  assert.equal((await worker.request('board.refresh')).items.length, 0)
+  await worker.deactivate()
+})
+
 test('dismisses a finished session until its state changes', async () => {
   const host = hostWith([agent('t2', 'done', 5)])
   host.respond('terminal.read', { lines: ['first', '-----BEGIN PRIVATE KEY-----', ...Array(21).fill('fake key body'),
     '-----END PRIVATE KEY-----', 'A or B?'], truncated: false })
-  const worker = await mountWorker(main, { host })
+  const worker = await mountWorker(offline, { host })
   const [item] = (await worker.request('board.refresh')).items
   const dismissals = await Promise.allSettled([
     worker.request('board.dismiss', { key: item!.key }), worker.request('board.dismiss', { key: item!.key })
@@ -49,7 +162,7 @@ test('dismisses a finished session until its state changes', async () => {
   assert.deepEqual(acknowledged.activity?.map(({ status, answer }) => [status, answer]), [['acknowledged', undefined]])
   assert.deepEqual(acknowledged.activity?.[0]?.context, { kind: 'terminal', text: 'first\n[비공개 키]\nA or B?' })
   assert.equal((await worker.request('board.refresh')).items.length, 0)
-  host.respond('agents.list', { agents: [agent('t2', 'done', 50)] })
+  host.respond('agents.list', { agents: [agent('t2', 'done', 5000)] })
   assert.equal((await worker.request('board.refresh')).items.length, 1)
   assert.deepEqual(host.data().storage.dismissed, [])
   await worker.deactivate()
@@ -57,7 +170,7 @@ test('dismisses a finished session until its state changes', async () => {
 
 test('acknowledges a terminal card without capturing output from a newer state', async () => {
   const host = hostWith([agent('t2', 'done', 5)])
-  const worker = await mountWorker(main, { host })
+  const worker = await mountWorker(offline, { host })
   const [item] = (await worker.request('board.get')).items
   host.respond('agents.list', { agents: [agent('t2', 'working', 50)] })
   const result = await worker.request('board.dismiss', { key: item!.key })
@@ -69,7 +182,7 @@ test('acknowledges a terminal card without capturing output from a newer state',
 
 test('reads and opens a session without ever typing into it', async () => {
   const host = hostWith([agent('t3', 'waiting', 9)])
-  const worker = await mountWorker(main, { host })
+  const worker = await mountWorker(offline, { host })
   const [item] = (await worker.request('board.refresh')).items
   assert.deepEqual(await worker.request('board.output', { key: item!.key }), { text: 'first\nA or B?' })
   assert.deepEqual(await worker.request('board.open', { key: item!.key }), { opened: true })
@@ -84,7 +197,7 @@ test('chat navigation refuses a duplicate title even when the other chat is work
   const host = hostWith([chat, { ...chat, state: 'working', sessionId: 'b' }])
   host.respond('workspace.list', { workspaces: [workspace('chat-only', 0)], truncated: false })
   host.respond('workspace.open', { opened: true })
-  const worker = await mountWorker(main, { host })
+  const worker = await mountWorker(offline, { host })
   const [item] = (await worker.request('board.refresh')).items
   assert.equal(item!.chatTitle, '연습')
   assert.deepEqual(await worker.request('board.open', { key: item!.key }), { opened: false })
@@ -97,10 +210,35 @@ const settings = { auto: true, needs: { provider: 'claude', name: 'sonnet' }, do
 const fakeReport = { summary: '완료', question: '', recommendation: '', options: [], verification: '', followUp: '', git: '', model: 'codex' }
 const tick = () => new Promise(resolve => setTimeout(resolve, 10))
 
+test('summarizes newly finished sessions by default, but not decisions, and stops when turned off', async () => {
+  const saved = { auto: false, needs: settings.needs, done: settings.done }
+  const host = hostWith([agent('t1', 'done', 1), agent('t2', 'working', 1)], { settings: saved })
+  const calls: string[] = []
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
+    listChats: async () => [], analyze: async ({ kind }) => { calls.push(kind); return fakeReport }
+  }) }, { host })
+  const next = async (...agents: unknown[]) => {
+    host.respond('agents.list', { agents })
+    await worker.request('board.refresh')
+    await tick()
+  }
+  await worker.request('board.refresh')
+  await tick()
+  assert.deepEqual(calls, [])
+  await next(agent('t1', 'done', 1), agent('t2', 'waiting', 2))
+  assert.deepEqual(calls, [])
+  await next(agent('t1', 'done', 1), agent('t2', 'done', 3))
+  assert.deepEqual(calls, ['done'])
+  await worker.request('board.settings', { ...saved, autoDone: false })
+  await next(agent('t1', 'done', 1), agent('t2', 'done', 4))
+  assert.deepEqual(calls, ['done'])
+  await worker.deactivate()
+})
+
 test('auto analysis skips the initial backlog and runs once for a new state', async () => {
   const host = hostWith([agent('t1', 'waiting', 10)], { settings })
   const calls: unknown[] = []
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     analyze: async input => { calls.push(input); return fakeReport }
   }) }, { host })
   await worker.request('board.refresh')
@@ -120,12 +258,12 @@ test('stores model choices, deduplicates running jobs and drops stale results', 
   let calls = 0
   let finish!: () => void
   const gate = new Promise<void>(resolve => { finish = resolve })
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     analyze: async () => { calls++; await gate; return fakeReport }
   }) }, { host })
   const start = await worker.request('board.refresh')
   assert.equal(start.settings?.auto, false)
-  const config = { ...settings, auto: false }
+  const config = { ...settings, auto: false, autoDone: false }
   await worker.request('board.settings', config)
   assert.deepEqual(host.data().storage.settings, config)
   await assert.rejects(worker.request('board.settings', { ...config, needs: { provider: 'claude', name: '--help' } }))
@@ -145,7 +283,7 @@ test('stores model choices, deduplicates running jobs and drops stale results', 
 test('loads native chat history and admits one reply per turn only', async () => {
   const host = hostWith([{ ...agent('a', 'waiting', 42), terminalId: null, title: null }])
   let sent = 0
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [{ kind: 'chat', worktreeId: 'p::/tmp/a', orcaSessionId: 'id', title: '질문', agent: 'claude', state: 'waiting', updatedAt: 42 }],
     pendingPrompt: async () => undefined,
     readChat: async () => '대화 내용',
@@ -174,7 +312,7 @@ test('restores recent activity and opens only the matching local session after a
   const host = hostWith([native])
   const source = { kind: 'chat', worktreeId: 'p::/tmp/a', orcaSessionId: 'q1', title: '테스트',
     agent: 'claude', state: 'done', updatedAt: 50, lastAssistantMessage: '지금 Push할까요?' } as const
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [source],
     replyChat: async () => ({ accepted: true })
   }) }, { host })
@@ -188,16 +326,16 @@ test('restores recent activity and opens only the matching local session after a
   restored.respond('workspace.readContext', { workspaceId: 'a', branch: 'main', displayName: 'main', terminals: [] })
   const renamed = { ...source, title: '변경된 이름', state: 'working' } as const
   let chats: Awaited<ReturnType<typeof listChats>> = [renamed]
-  const focused: string[] = []
+  const focused: unknown[][] = []
   const looked: string[][] = []
   let resumable: Awaited<ReturnType<typeof findResumable>>
   restored.respond('agent.resume', { terminalId: 'resumed', started: true })
-  const next = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const next = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => chats,
     findResumable: async (id, path) => { looked.push([id, path]); return resumable },
-    focusChat: async (title, stillActive) => {
+    focusChat: async (title, stillActive, answer) => {
       if (!await stillActive()) return false
-      focused.push(title)
+      focused.push([title, answer])
       return true
     }
   }) }, { host: restored })
@@ -223,11 +361,12 @@ test('restores recent activity and opens only the matching local session after a
   assert.deepEqual(restored.callsOf('agent.resume'),
     [{ workspaceId: 'a', agent: 'codex', sessionId: 'provider-1' }])
   assert.deepEqual(restored.callsOf('terminal.focus'), [{ terminalId: 'resumed' }])
-  chats = [renamed, { ...renamed, orcaSessionId: 'duplicate-title' }]
-  assert.deepEqual(await next.request('board.openActivity', input), { opened: false })
+  chats = [renamed, { ...renamed, orcaSessionId: 'duplicate-title', lastAssistantMessage: '다른 답' }]
+  assert.deepEqual(await next.request('board.openActivity', input), { opened: true })
   assert.deepEqual(await next.request('board.openActivity', { id: 'missing' }), { opened: false })
-  assert.deepEqual(focused, ['변경된 이름'])
-  assert.equal(restored.callsOf('workspace.open').length, 1)
+  // The title alone is enough until another chat shares it.
+  assert.deepEqual(focused, [['변경된 이름', undefined], ['변경된 이름', '지금 Push할까요?']])
+  assert.equal(restored.callsOf('workspace.open').length, 2)
   await next.deactivate()
 })
 
@@ -240,12 +379,12 @@ test('acknowledgment preserves the reviewed completion after a newer chat turn a
   let chat = { kind: 'chat' as const, worktreeId: 'p::/tmp/a', orcaSessionId: 'q1', title: '완료 카드',
     agent: 'claude', state: 'done' as const, updatedAt: 50,
     lastAssistantMessage: '확인한 결과.\n' + fakeSecret + '\n' + 'x'.repeat(1800) }
-  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => main.setupBoard(orca, {
+  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => setup(orca, {
     listChats: async () => [chat]
   }) }
   const worker = await mountWorker(definition, { host })
   const [card] = (await worker.request('board.get')).items
-  chat = { ...chat, updatedAt: 60, lastAssistantMessage: '이후 작업 결과.' }
+  chat = { ...chat, updatedAt: 6000, lastAssistantMessage: '이후 작업 결과.' }
   const result = await worker.request('board.dismiss', { key: card!.key })
   const captured = result.activity?.[0]?.context
   assert.equal(captured?.kind, 'chat')
@@ -260,7 +399,7 @@ test('acknowledgment preserves the reviewed completion after a newer chat turn a
 
   const restarted = await mountWorker(definition, { host: hostWith([native], persisted) })
   const newBoard = await restarted.request('board.get')
-  assert.equal(newBoard.items[0]?.since, 60)
+  assert.equal(newBoard.items[0]?.since, 6000)
   assert.deepEqual(newBoard.activity?.[0]?.context, captured)
   assert.equal(newBoard.activity?.[1]?.id, 'legacy')
   assert.equal(newBoard.activity?.[1]?.context, undefined)
@@ -271,7 +410,7 @@ test('uses an existing completion summary and verification without another AI ru
   const host = hostWith([{ ...agent('a', 'done', 50), terminalId: null, title: null }])
   let calls = 0
   const report = { ...fakeReport, summary: '릴리스 빌드를 만들었습니다.', verification: '테스트 5개 통과' }
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [{ kind: 'chat', worktreeId: 'p::/tmp/a', orcaSessionId: 'q1', title: '완료 카드',
       agent: 'claude', state: 'done', updatedAt: 50, lastAssistantMessage: '빌드 단계가 끝났습니다.' }],
     readChat: async () => '대화 내용',
@@ -296,7 +435,7 @@ test('records concurrent reply attempts and distinguishes a refusal from unknown
     kind: 'chat' as const, worktreeId: 'p::/tmp/a', orcaSessionId: id,
     title: id, agent: 'claude', state: 'waiting' as const, updatedAt: 50
   }))
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => chats, pendingPrompt: async () => undefined,
     replyChat: async ({ orcaSessionId }) => {
       if (orcaSessionId === 'unknown') throw Object.assign(new Error('전송 결과 미확인'), { deliveryUnknown: true })
@@ -317,7 +456,7 @@ test('records concurrent reply attempts and distinguishes a refusal from unknown
 test('changing effort refreshes only the matching kind and persists the CLI option', async () => {
   const host = hostWith([agent('one', 'waiting', 1), agent('two', 'done', 2)])
   const efforts: Array<string | undefined> = []
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     analyze: async input => { efforts.push(input.model.effort); return fakeReport }
   }) }, { host })
   const start = await worker.request('board.refresh')
@@ -350,7 +489,7 @@ test('native choice waits for a verified receipt before automatic completion ana
   let done = 0
   let confirm!: () => void
   const verifying = new Promise<boolean>(resolve => { confirm = () => resolve(true) })
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => done ? [{ ...choiceChat, state: 'done', updatedAt: done }] : [choiceChat],
     pendingPrompt: pending,
     readChoices: async (_title, _q, _active, focus) => { assert.equal(focus, false); return choices },
@@ -395,7 +534,7 @@ test('native choice waits for a verified receipt before automatic completion ana
   await tick()
   assert.deepEqual(reports, [selection])
   assert.deepEqual((await worker.request('board.refresh')).items[0]!.selection, selection)
-  done = 60
+  done = 6000
   const later = await worker.request('board.refresh')
   assert.equal(later.items[0]!.selection, undefined)
   assert.deepEqual(later.activity?.[0]?.followUp, { state: 'reported', at: 55, text: '점선으로 변경했어요.' })
@@ -410,7 +549,7 @@ test('loads choices explicitly outside the active workspace and rejects a change
   let approval = false
   let updatedAt = 50
   let clicks = 0
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [{ ...choiceChat, updatedAt }, ...(duplicate ? [{ ...choiceChat, orcaSessionId: 'other' }] : [])],
     pendingPrompt: async () => approval ? { kind: 'approval', text: question, options: [] } : pending(),
     readChoices: async (_title, _q, _active, focus) => focus ? choices : [],
@@ -439,7 +578,7 @@ test('shows closing action requests without reviving dismissed or quoted questio
   const host = hostWith([{ ...agent('a', 'done', 50), terminalId: null, title: null }])
   const text = '지금까지 개발한 기능을 모두 커밋하고 v0.3.0으로 Push할까요?'
   let updatedAt = 50
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [{ ...choiceChat, state: 'done', updatedAt, lastAssistantMessage: '설명\n\n**' + text + '**' }]
   }) }, { host })
   const [card] = (await worker.request('board.refresh')).items
@@ -452,7 +591,7 @@ test('shows closing action requests without reviving dismissed or quoted questio
   assert.deepEqual(dismissed.activity?.map(({ kind, status, question, answer }) => [kind, status, question, answer]),
     [['dismissed', 'dismissed', text, undefined]])
   assert.equal((await worker.request('board.refresh')).items.length, 0)
-  updatedAt++
+  updatedAt += 5000
   assert.equal((await worker.request('board.refresh')).items.length, 1)
   await worker.deactivate()
   for (const line of ['진행할까요?', '어떤 모델을 선택하시겠어요?', '지금 푸시해도 될까요?', '어떤 색이 좋으세요?', '어디에 저장하면 될까요?', 'Which folder should I use?', '어떤 색？', '원하는 색상을 알려주세요.']) {
@@ -467,7 +606,7 @@ test('unchanged questions preserve card identity across tool updates while since
   const host = hostWith([{ ...agent('a', 'waiting', 50), terminalId: null, title: null }])
   let updatedAt = 50
   let text = '진행할까요?'
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [{ ...choiceChat, updatedAt }],
     pendingPrompt: async () => ({ kind: 'question', text, options: [], labels: ['예','아니오'] })
   }) }, { host })
@@ -490,7 +629,7 @@ test('direct decisions skip AI and retain the original question across clarifica
   const sent: string[] = []
   let analyses = 0
   let reads = 0
-  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => main.setupBoard(orca, {
+  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => setup(orca, {
     listChats: async () => [chat],
     readChat: async () => '완료',
     readDirect: async () => { reads++; return decision },
@@ -550,7 +689,7 @@ test('clarification respects a native approval and does not attach an unrelated 
   const host = hostWith([{ ...agent('a', 'done', 50), terminalId: null, title: null }])
   let chat: Awaited<ReturnType<typeof listChats>>[number] = { ...choiceChat, state: 'done', lastAssistantMessage: 'Push할까요?' }
   let sends = 0
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [chat],
     replyChat: async () => ({ accepted: ++sends > 1 }),
     readClarification: async () => undefined,
@@ -578,10 +717,10 @@ test('repeated clarification questions keep separate answers and are archived on
   const host = hostWith([{ ...agent('a', 'done', 50), terminalId: null, title: null }])
   let updatedAt = 50
   const prompts: string[] = []
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => [{ ...choiceChat, state: 'done', updatedAt,
       lastAssistantMessage: updatedAt === 50 ? 'Push할까요?' : '추가 설명' }],
-    replyChat: async (_, text) => { prompts.push(text); updatedAt++; return { accepted: true } },
+    replyChat: async (_, text) => { prompts.push(text); updatedAt += 5000; return { accepted: true } },
     readClarification: async (_, text) => '설명 ' + (prompts.indexOf(text) + 1)
   }) }, { host })
   let card = (await worker.request('board.get')).items[0]!
@@ -607,7 +746,7 @@ test('follows an admitted reply through restart and hides private receipt data f
   const anchor = 'a'.repeat(64)
   let reads = 0
   let sends = 0
-  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => main.setupBoard(orca, {
+  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => setup(orca, {
     listChats: async () => [chat],
     replyChat: async () => { sends++; return { accepted: true, requestId: 'private-request', anchor } },
     pendingPrompt: async () => undefined,
@@ -660,7 +799,7 @@ test('does not attribute a result from another workspace or an ambiguous session
   const source = { ...choiceChat, state: 'done' as const, lastAssistantMessage: '계속할까요?' }
   let chats: Awaited<ReturnType<typeof listChats>> = [source]
   let reads = 0
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => chats,
     replyChat: async () => ({ accepted: true }),
     readResult: async () => { reads++; return { state: 'reported', at: 51, text: '무관한 결과' } }
@@ -694,7 +833,7 @@ test('only checks provable recent legacy replies and expires unresolved decision
     ]
   })
   const checked: string[] = []
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => ['legacy', 'expired', 'too-old'].map(orcaSessionId => ({ ...chat, orcaSessionId })),
     readResult: async (item, entry, tracking) => {
       checked.push(entry.id)
@@ -723,7 +862,7 @@ test('recovers old unconfirmed result lookups once, skipping conversations that 
     target: { orcaSessionId: chat.orcaSessionId, worktreeId: chat.worktreeId, workspaceId: 'a' }
   })) })
   const reads: string[] = []
-  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => main.setupBoard(orca, {
+  const definition = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => setup(orca, {
     listChats: async () => chats,
     readResult: async (item, entry, proof) => {
       reads.push(entry.id)
@@ -748,7 +887,7 @@ test('coalesces refreshes that arrive while a result is being verified', async (
   let resolveRead!: () => void
   const blocked = new Promise<void>(resolve => { resolveRead = resolve })
   let reads = 0
-  const worker = await mountWorker({ ...main, default: orca => main.setupBoard(orca, {
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, {
     listChats: async () => { reads++; return [chat] },
     replyChat: async () => ({ accepted: true }),
     readResult: async item => { await blocked; return { state: 'reported', at: item.since, text: '결과' } }
@@ -775,7 +914,7 @@ test('prunes older legacy decisions on load and retains only the newest 20 after
       title: '과거 기록', project: 'demo', workspace: 'a', canOpen: false }
   }))
   const host = hostWith([agent('t2', 'done', 50)], { decisionActivity: legacy })
-  const worker = await mountWorker(main, { host })
+  const worker = await mountWorker(offline, { host })
   const board = await worker.request('board.get')
   const newest = legacy.slice(10).reverse()
   assert.deepEqual(board.activity, newest.map(record => record.entry))

@@ -18,6 +18,26 @@ export function findChatTab(tree: string, title: string): number | null {
   return found
 }
 
+// Chats can share a tab title. The sidebar row also shows the last answer, the
+// same text `agent list` reports: "<status> <title> - <answer> <model> <age>, Text: …".
+export function findChatRow(tree: string, title: string, answer: string): number | null {
+  const flat = (text: string) => text.replace(/\s+/g, ' ').trim()
+  if (!flat(title) || !flat(answer)) return null
+  const label = `${flat(title)} - ${flat(answer)} `
+  let found: number | null = null
+  for (const line of tree.split('\n')) {
+    const row = /^\s*(\d+) outline row (.+)$/.exec(line)
+    if (!row) continue
+    const text = flat(row[2]!)
+    const start = text.indexOf(label)
+    // Only a short status may come before it, and only the model and age after it.
+    if (start < 0 || start > 30 || !/^(?:\S+ ){0,3}\S+, Text: /.test(text.slice(start + label.length))) continue
+    if (found !== null) return null
+    found = Number(row[1])
+  }
+  return found
+}
+
 export function cli(...args: string[]): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile('/Applications/Orca.app/Contents/Resources/bin/orca', [...args, '--json'],
@@ -81,7 +101,7 @@ type Chat = {
 
 export async function listChats(): Promise<Chat[]> {
   const { result } = JSON.parse(await cli('agent', 'list'))
-  if (result.truncated) return []
+  if (result.truncated) throw new Error('채팅 목록이 잘렸습니다.')
   return result.agents.filter((row: Chat) => row.kind === 'chat' && row.orcaSessionId)
 }
 
@@ -89,24 +109,25 @@ function computer(session: string, action: string, ...args: string[]): Promise<s
   return cli('computer', action, '--app', 'com.stablyai.orca', '--session', session, '--no-screenshot', ...args)
 }
 
-export async function focusChat(title: string, stillActive: () => Promise<boolean>): Promise<boolean> {
+/** Pass the chat's last answer when other chats share its title; its sidebar row then identifies it. */
+export async function focusChat(title: string, stillActive: () => Promise<boolean>, answer?: string): Promise<boolean> {
   // The workspace may still be drawing its tabs just after it opens.
   for (let attempt = 0; attempt < 3; attempt++) {
     if (attempt) await new Promise(resolve => setTimeout(resolve, 400))
-    const clicked = await clickTab(title, stillActive)
+    const clicked = await clickChat(title, stillActive, answer)
     if (clicked !== undefined) return clicked
   }
   return false
 }
 
-/** Undefined means the tab was not ready and nothing was clicked. */
-async function clickTab(title: string, stillActive: () => Promise<boolean>): Promise<boolean | undefined> {
+/** Undefined means the tab or row was not ready and nothing was clicked. */
+async function clickChat(title: string, stillActive: () => Promise<boolean>, answer?: string): Promise<boolean | undefined> {
   const session = `my-board-${Date.now()}`
-  const state = JSON.parse(await computer(session, 'get-app-state', '--query', 'sortable'))
+  const state = JSON.parse(await computer(session, 'get-app-state', '--query', answer === undefined ? 'sortable' : 'outline row'))
   const snapshot = state.result?.snapshot
   const windowId = snapshot?.window?.id
   if (!Number.isInteger(windowId) || snapshot.truncation?.truncated) return
-  const index = findChatTab(snapshot.treeText, title)
+  const index = answer === undefined ? findChatTab(snapshot.treeText, title) : findChatRow(snapshot.treeText, title, answer)
   if (index === null || !await stillActive()) return
   const click = await computer(session, 'click', '--window-id', String(windowId), '--element-index', String(index))
   return JSON.parse(click).ok === true

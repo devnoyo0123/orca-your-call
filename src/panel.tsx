@@ -3,6 +3,7 @@ import {
   atom, Badge, Box, Button, Callout, CodeView, Collapsible, EmptyState, Heading, IconButton, plugin, read,
   Input, RelativeTime, Row, Select, set, Skeleton, Spinner, Stack, Switch, Text, Textarea, type PanelContext
 } from 'orca'
+import { automatic } from './protocol'
 import type { Board, BoardItem, DecisionActivity, Settings, ModelCatalog } from './protocol'
 
 const board = atom<Board | null>(null)
@@ -205,7 +206,9 @@ function Preferences({ value }: { value: Settings }) {
           </Stack>
         )
       })}
-      <Switch label="새로 답이 필요하거나 완료된 세션 자동 분석" checked={value.auto}
+      <Switch label="완료되면 자동 요약" checked={automatic(value, 'done')}
+        disabled={busy} onChange={(autoDone) => set(settings, { ...value, autoDone })} />
+      <Switch label="답이 필요하면 결정 카드 자동 생성" checked={value.auto}
         disabled={busy} onChange={(auto) => set(settings, { ...value, auto })} />
       <Row>
         <Button size="sm" disabled={busy} onPress={() => save(value)}>설정 저장</Button>
@@ -463,6 +466,11 @@ function Item({ item }: { item: BoardItem }) {
   )
 }
 
+function autoLabel(value: Settings) {
+  if (automatic(value, 'done')) return value.auto ? '자동 분석' : '완료 자동 요약'
+  return value.auto ? '결정 카드 자동' : '수동 분석'
+}
+
 function modelLabel(model: Settings['needs']) {
   return (model.name || model.provider) + (model.effort ? ' (' + model.effort + ')' : '')
 }
@@ -606,7 +614,7 @@ export default function Panel() {
       {editing && <Preferences value={editing} />}
       {!editing && saved && (
         <Row align="center" gap="xs" wrap>
-          <Badge tone={saved.auto ? 'accent' : 'neutral'}>{saved.auto ? '자동 분석' : '수동 분석'}</Badge>
+          <Badge tone={saved.auto || automatic(saved, 'done') ? 'accent' : 'neutral'}>{autoLabel(saved)}</Badge>
           <Text muted size="xs">{`결정 ${modelLabel(saved.needs)} · 요약 ${modelLabel(saved.done)}`}</Text>
         </Row>
       )}
