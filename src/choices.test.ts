@@ -31,6 +31,16 @@ test('extracts only native option labels and their snapshot indexes', () => {
   assert.deepEqual(questionControls(tree, '배지', question), [])
 })
 
+test('matches a question with line breaks to its one-line name', () => {
+  const long = question + '\n\n바뀌는 내용:\n1. 테두리  두께\n2. 색'
+  const form = tree
+    .replace(`106 container ${question}`, `106 container ${question} 바뀌는 내용: 1. 테두리 두께 2. 색`)
+    .replace(`\t\t108 text ${question}`, `\t\t108 text ${question}\n\t\t119 text 바뀌는 내용:\n\t\t120 content list\n\t\t\t121 text 테두리 두께`)
+  assert.deepEqual(questionControls(form, title, long).map(option => option.id), [111, 112])
+  assert.deepEqual(questionControls(form, title, question), [])
+  assert.deepEqual(questionControls(form, title, long + '\n3. 크기'), [])
+})
+
 test('does not select from incomplete, ambiguous, prefilled or non-question forms', () => {
   for (const unsafe of [
     tab + '\n' + tree, tree + '\n' + tree.slice(tree.indexOf('106 container')),

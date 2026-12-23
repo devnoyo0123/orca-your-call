@@ -79,6 +79,7 @@ test('requires the correct tab, exact question and a single matching resolved an
     assert.equal(agrees(invalid), false)
   }
   assert.equal(receiptMatches(tree, '연습', '배지 모양', options[0]!, [...options, '원형 다른 모양']), false)
+  assert.equal(receiptMatches(tree, '연습', '배지\n\n모양', options[0]!, options), true)
 })
 
 test('an answer only describes the latest question in the same turn', async () => {

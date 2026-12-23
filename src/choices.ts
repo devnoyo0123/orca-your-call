@@ -3,11 +3,17 @@ import { cli, findChatTab, focusChat } from './chat'
 type Choice = { id: number; label: string }
 type Active = () => Promise<boolean>
 
+/** Orca's accessibility names show a question on one line, whatever its line breaks. */
+export function oneLine(text: string): string {
+  return text.trim().replace(/\s+/g, ' ')
+}
+
 // Match the native question form, never the transcript, AI suggestions or permission dialogs.
 export function questionControls(tree: string, title: string, question: string): Choice[] {
-  if (!question.trim() || /[\r\n]/.test(question) || findChatTab(tree, title) === null) return []
+  if (!question.trim() || findChatTab(tree, title) === null) return []
   const lines = tree.split('\n')
-  const starts = lines.filter(line => line.replace(/^\s*\d+ container /, '') === question)
+  const starts = lines.filter(line => /^\s*\d+ container /.test(line) &&
+    oneLine(line.replace(/^\s*\d+ container /, '')) === oneLine(question))
   if (starts.length !== 1) return []
   const start = starts[0]!
   const indent = start.match(/^\s*/)![0]
@@ -16,7 +22,8 @@ export function questionControls(tree: string, title: string, question: string):
     if (!line.startsWith(indent + '\t')) break
     form.push(line.trim())
   }
-  if (!form.some(row => row.replace(/^\d+ text /, '') === question) ||
+  const shown = question.split(/\r?\n/).map(oneLine).filter(Boolean)
+  if (!form.some(row => /^\d+ text /.test(row) && shown.includes(oneLine(row.replace(/^\d+ text /, '')))) ||
       !/^\d+ button (건너뛰기|Skip)$/.test(form.at(-1) ?? '')) return []
 
   const first = form.findIndex(row => /^\d+ button (취소|Cancel)$/.test(row)) + 1

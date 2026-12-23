@@ -1,4 +1,5 @@
 import { cli, findChatTab } from './chat'
+import { oneLine } from './choices'
 import type { BoardItem } from './protocol'
 
 export type Entry = {
@@ -82,7 +83,8 @@ export function receiptMatches(tree: string, title: string, question: string, an
   if (findChatTab(tree, title) === null) return false
   const lines = tree.split('\n').map(line => line.trim().replace(/^\d+ /, ''))
   const headings = lines.flatMap((line, i) =>
-    (line === 'button 질문: ' + question || line === 'button Question: ' + question) ? [i] : [])
+    ['질문: ', 'Question: '].some(prefix => line.startsWith('button ' + prefix) &&
+      oneLine(line.slice(('button ' + prefix).length)) === oneLine(question)) ? [i] : [])
   if (headings.length !== 1) return false
   const i = headings[0]!
   if (!['text 해결됨', 'text Resolved'].includes(lines[i + 2]!)) return false
