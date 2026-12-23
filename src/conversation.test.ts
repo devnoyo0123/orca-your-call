@@ -1,5 +1,5 @@
 import { assert, test } from 'orca/testing'
-import { readChat, replyChat, pendingPrompt, receiptMatches, selectionApplies } from './conversation'
+import { readAnswer, readChat, replyChat, pendingPrompt, receiptMatches, selectionApplies } from './conversation'
 import type { BoardItem } from './protocol'
 
 const item: BoardItem = {
@@ -125,4 +125,13 @@ test('a verified Codex selection is scoped to the last question in the latest tu
   for (const later of [{ kind: 'message', role: 'user' }, { ...codexPrompt, text: '다른 질문?\n- A\n- B' }]) {
     assert.ok(!await selectionApplies(codex, '진행할까요?', mock([...entries, later]).run))
   }
+})
+
+test('reads the whole last answer, but not one the user already followed up', async () => {
+  const long = '가'.repeat(500) + '\n\n커밋할까요?'
+  const read = (...entries: unknown[]) => readAnswer('id', async () =>
+    JSON.stringify({ result: { kind: 'chat', orcaSessionId: 'id', entries, limited: false } }))
+  const answer = { kind: 'message', role: 'assistant', text: long }
+  assert.equal(await read(answer, { kind: 'tool', name: 'Bash' }), long)
+  assert.equal(await read(answer, { kind: 'message', role: 'user', text: '응' }), undefined)
 })

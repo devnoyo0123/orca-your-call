@@ -16,7 +16,7 @@ function conflict(message: string) {
   return Object.assign(new Error(message), { code: 'conflict' })
 }
 
-export async function history(item: BoardItem, run: typeof cli, limit = 32): Promise<History> {
+export async function history(item: Pick<BoardItem, 'orcaSessionId' | 'terminalId'>, run: typeof cli, limit = 32): Promise<History> {
   if (!item.orcaSessionId || item.terminalId) throw conflict('채팅 세션을 확인할 수 없습니다.')
   try {
     const { result } = JSON.parse(await run('agent', 'read', 'orca_session_id:' + item.orcaSessionId, '--limit', String(limit)))
@@ -107,6 +107,13 @@ export async function verifySelection(item: BoardItem, question: string, answer:
     } catch { return false }
   }
   return false
+}
+
+/** The whole last answer. The chat list only carries its first 200 characters. */
+export async function readAnswer(orcaSessionId: string, run = cli): Promise<string | undefined> {
+  const { entries } = await history({ orcaSessionId, terminalId: null }, run, 8)
+  const last = entries.reverse().find(entry => entry.kind === 'message')
+  if (last?.role === 'assistant') return last.text?.trim()
 }
 
 export async function readChat(item: BoardItem, run = cli): Promise<string> {

@@ -10,7 +10,7 @@ import { automatic } from './protocol'
 import { validEffort } from './effort'
 import { findResumable } from './resume'
 import { analyze, redact } from './analysis'
-import { readChat, replyChat, pendingPrompt, selectionAnchor, verifySelection, selectionApplies } from './conversation'
+import { readAnswer, readChat, replyChat, pendingPrompt, selectionAnchor, verifySelection, selectionApplies } from './conversation'
 import { readChoices, clickChoice, matchesLabels } from './choices'
 
 const defaults: Settings = {
@@ -29,7 +29,7 @@ function validSettings(value: unknown): value is Settings {
     validModel(settings.needs) && validModel(settings.done)
 }
 
-const defaultsServices = { readResult, readDirect, readClarification, analyze, readChat, replyChat, listChats, pendingPrompt, selectionAnchor, verifySelection, selectionApplies, readChoices, clickChoice, focusChat, findResumable }
+const defaultsServices = { readResult, readDirect, readClarification, analyze, readAnswer, readChat, replyChat, listChats, pendingPrompt, selectionAnchor, verifySelection, selectionApplies, readChoices, clickChoice, focusChat, findResumable }
 type Services = typeof defaultsServices
 type Workspace = { path: string; worktreeId: string }
 type Selection = NonNullable<BoardItem['selection']>
@@ -172,7 +172,8 @@ function askedQuestion(message: string): string | undefined {
 
 async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], paths: Map<string, Workspace>,
   completions: Map<string, CompletionContext>, threads: ReturnType<typeof threadStore>,
-  known: Map<string, string[]>): Promise<{ board: Board; inventory: Inventory; turns: Map<string, string> }> {
+  known: Map<string, string[]>,
+  closingQuestionOf: (key: string, orcaSessionId: string, preview?: string | null) => Promise<string | undefined>): Promise<{ board: Board; inventory: Inventory; turns: Map<string, string> }> {
   const list = await orca.host.call('workspace.list', { includeStatus: true })
   let incomplete = list.truncated || list.statusTruncated === true
   const pending = [...list.workspaces]
@@ -226,7 +227,8 @@ async function collect(orca: OrcaWorkerApi, listChats: Services['listChats'], pa
             working += 1
             if (!threads.find({ workspaceId: entry.id, orcaSessionId: agent.orcaSessionId })) continue
           }
-          const question = agent.state === 'done' && agent.orcaSessionId ? decisionQuestion(agent.lastAssistantMessage) : undefined
+          const question = agent.state === 'done' && agent.orcaSessionId
+            ? await closingQuestionOf(key, agent.orcaSessionId, agent.lastAssistantMessage) : undefined
           if (inactive && agent.state === 'done' && Date.now() - agent.stateStartedAt > INACTIVE_DONE_MS &&
               !question && !agent.lastAssistantMessage?.trimStart().startsWith('[orca-decision]') &&
               !threads.find({ workspaceId: entry.id, orcaSessionId: agent.orcaSessionId })) continue
@@ -273,6 +275,8 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
   const services = { ...defaultsServices, ...overrides }
   const threads = threadStore(orca)
   const directChecks = new Map<string, DirectDecision | undefined>()
+  /** What each finished turn asked, read once from its whole answer. */
+  const questions = new Map<string, string | undefined>()
   const asking = new Set<string>()
   // Keep the verified receipt through the intervening working state, then bind
   // it to just the first completion for this session.
@@ -677,6 +681,19 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     }
   }
 
+  // The list cuts answers to 200 characters, which usually drops the question.
+  async function closingQuestionOf(key: string, orcaSessionId: string, preview?: string | null) {
+    if (questions.has(key)) return questions.get(key)
+    try {
+      const question = decisionQuestion(await services.readAnswer(orcaSessionId) ?? preview)
+      questions.set(key, question)
+      return question
+    } catch {
+      // Judge by the preview for now and read the answer on the next refresh.
+      return decisionQuestion(preview)
+    }
+  }
+
   async function run(): Promise<Board> {
     await ready
     let board: Board
@@ -692,7 +709,7 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
       for (const key of [...await dismissedKeys(orca), ...(all?.items ?? []).map(item => item.key)]) {
         known.set(sessionOf(key), [...known.get(sessionOf(key)) ?? [], key])
       }
-      const collected = await collect(orca, services.listChats, nextPaths, nextCompletions, threads, known)
+      const collected = await collect(orca, services.listChats, nextPaths, nextCompletions, threads, known, closingQuestionOf)
       turns = collected.turns
       board = collected.board
       inventory = collected.inventory
@@ -711,6 +728,7 @@ export function setupBoard(orca: OrcaWorkerApi, overrides: Partial<Services> = {
     })
     const live = new Set(board.items.map(item => item.key))
     for (const key of directChecks.keys()) if (!live.has(key)) directChecks.delete(key)
+    for (const key of questions.keys()) if (turns.get(sessionOf(key)) !== key) questions.delete(key)
     await withDismissals(async () => {
       const hidden = await dismissedKeys(orca)
       // Forget a dismissal once its session takes another turn. A session that is

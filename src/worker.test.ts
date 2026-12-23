@@ -5,7 +5,7 @@ import type { findResumable } from './resume'
 
 // Finished cards are summarized by default. Cases must never start a real AI CLI,
 // and plain ones must not read the chats of an Orca running on this machine.
-const setup: typeof main.setupBoard = (orca, services) => main.setupBoard(orca, { analyze: async () => fakeReport, ...services })
+const setup: typeof main.setupBoard = (orca, services) => main.setupBoard(orca, { analyze: async () => fakeReport, readAnswer: async () => undefined, ...services })
 const offline = { ...main, default: (orca: Parameters<typeof main.setupBoard>[0]) => setup(orca, { listChats: async () => [] }) }
 
 const workspace = (id: string, terminalCount = 1) => ({
@@ -617,6 +617,31 @@ test('finds a question followed by options or a note, but not quoted or discusse
     '왜 느릴까? 캐시가 없어서입니다.',
     '"새로 만들까요?" 창이 뜹니다.'
   ]) assert.equal(main.decisionQuestion(message), undefined)
+})
+
+test('finds a question the chat list cut off, reading each finished turn once', async () => {
+  const host = hostWith([])
+  let chat = quietChat('s', 1, { lastAssistantMessage: '고쳤습니다. 설명이 길어서 목록에서는 여기까지만 보'  })
+  const reads: string[] = []
+  let broken = true
+  const worker = await mountWorker({ ...main, default: orca => setup(orca, { ...quietServices,
+    listChats: async () => [chat],
+    readAnswer: async id => {
+      reads.push(id)
+      if (broken) throw new Error('unavailable')
+      return '고쳤습니다. 긴 설명.\n\n커밋할까요?\n1. 네\n2. 아니요'
+    }
+  }) }, { host })
+  assert.equal((await worker.request('board.refresh')).items[0]!.kind, 'done')
+  broken = false
+  const [card] = (await worker.request('board.refresh')).items
+  assert.deepEqual([card!.kind, card!.decisionQuestion], ['needs', '커밋할까요?'])
+  await worker.request('board.refresh')
+  assert.equal(reads.length, 2)
+  chat = { ...chat, updatedAt: chat.updatedAt + 5000 }
+  await worker.request('board.refresh')
+  assert.equal(reads.length, 3)
+  await worker.deactivate()
 })
 
 test('makes decision cards for new questions by default', async () => {
