@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "my-board",
   "name": "내 결정 보드",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "답변 대기와 완료 세션을 모아 AI 요약, 결정 카드와 채팅 답장을 제공합니다.",
   "engines": {
     "orca": ">=1.4.259"
